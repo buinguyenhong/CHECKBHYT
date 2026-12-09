@@ -25,9 +25,32 @@ if hasattr(sys.stderr, 'reconfigure'):
     except Exception:
         pass
 
-CONFIG_FILE = "client_config.json"
-SESSION_DIR = "browser_session"
-TEMP_DIR = "downloaded_temp"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+WEB_APP_DIR = os.path.abspath(os.path.join(BASE_DIR, "..", "web_app"))
+if os.path.exists(os.path.join(WEB_APP_DIR, "services", "portal_automation.py")):
+    if WEB_APP_DIR not in sys.path:
+        sys.path.insert(0, WEB_APP_DIR)
+    from services.portal_automation import (
+        launch_native_browser as _shared_launch_native_browser,
+        read_excel_preserving_ma_lk_safe,
+        write_df_preserving_text_excel_safe,
+        find_listbh_key_col_safe,
+        normalize_ma_lk_cc,
+    )
+else:
+    if BASE_DIR not in sys.path:
+        sys.path.insert(0, BASE_DIR)
+    from portal_automation import (
+        launch_native_browser as _shared_launch_native_browser,
+        read_excel_preserving_ma_lk_safe,
+        write_df_preserving_text_excel_safe,
+        find_listbh_key_col_safe,
+        normalize_ma_lk_cc,
+    )
+
+CONFIG_FILE = os.path.join(BASE_DIR, "client_config.json")
+SESSION_DIR = os.path.join(BASE_DIR, "browser_session")
+TEMP_DIR = os.path.join(BASE_DIR, "downloaded_temp")
 
 os.makedirs(SESSION_DIR, exist_ok=True)
 os.makedirs(TEMP_DIR, exist_ok=True)
@@ -59,62 +82,6 @@ def parse_date_info(date_val):
         "d_str": d_obj.strftime("%d/%m/%Y"), # 01/08/2026
         "iso": d_obj.strftime("%Y-%m-%d")    # 2026-08-01
     }
-
-def _read_excel_preserving_ma_lk(file_path: str) -> pd.DataFrame:
-    df = pd.read_excel(file_path, dtype=str)
-    if df.empty:
-        return df
-    raw_len = len(df)
-    wb = None
-    try:
-        import openpyxl
-        from decimal import Decimal
-        wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
-        ws = wb.active
-        headers = next(ws.iter_rows(min_row=1, max_row=1, values_only=False), [])
-        lk_cols = [
-            (idx, str(h_cell.value or "").strip())
-            for idx, h_cell in enumerate(headers)
-            if str(h_cell.value or "").strip().lower() in {"ma_lk", "mã liên kết", "mã_lk", "ma lk", "so_seri"}
-            and str(h_cell.value or "").strip() in df.columns
-        ]
-        if lk_cols:
-            max_idx = max(idx for idx, _ in lk_cols)
-            extracted = {h_name: [] for _, h_name in lk_cols}
-            for row in ws.iter_rows(min_row=2, max_row=raw_len + 1, min_col=1, max_col=max_idx + 1, values_only=False):
-                for idx, h_name in lk_cols:
-                    c = row[idx] if idx < len(row) else None
-                    v = c.value if c is not None else None
-                    if v is None:
-                        extracted[h_name].append("")
-                    elif c.data_type in ("s", "str", "inlineStr") or isinstance(v, str):
-                        extracted[h_name].append(str(v).strip())
-                    elif c.data_type == "n" or isinstance(v, (int, float)):
-                        fmt = str(getattr(c, "number_format", "") or "").split(";")[0].strip()
-                        m = re.search(r"[0#]\.([0#]+)", fmt) if fmt.lower() not in ("", "general", "@") else None
-                        if m and len(m.group(1).rstrip("#")) > 0:
-                            dec_len = len(m.group(1).rstrip("#"))
-                            extracted[h_name].append(str(Decimal(str(v)).quantize(Decimal("1." + ("0" * dec_len)))))
-                        elif isinstance(v, float) and v.is_integer():
-                            extracted[h_name].append(str(int(v)))
-                        else:
-                            extracted[h_name].append(str(v).strip())
-                    else:
-                        extracted[h_name].append(str(v).strip())
-            for _, h_name in lk_cols:
-                vals = extracted[h_name]
-                if len(vals) >= raw_len:
-                    df[h_name] = vals[:raw_len]
-    except Exception:
-        pass
-    finally:
-        if wb is not None:
-            try:
-                wb.close()
-            except Exception:
-                pass
-    return df
-
 
 ACTIVE_CLIENT_GUI = None
 
@@ -489,15 +456,10 @@ class ClientRPAGui:
             messagebox.showwarning("Lỗi kết nối", f"Không thể kết nối tới {srv}. Vui lòng kiểm tra địa chỉ IP Server.")
 
     def _launch_native_browser(self, p):
-        """Khởi chạy Google Chrome hoặc Microsoft Edge native trên Windows."""
-        for ch in ["chrome", "msedge"]:
-            try:
-                b = p.chromium.launch(channel=ch, headless=False, args=["--start-maximized"])
-                self.log(f"Đã mở trình duyệt {ch.upper()} có sẵn trên máy ✅")
-                return b
-            except Exception:
-                pass
-        return p.chromium.launch(headless=False, args=["--start-maximized"])
+        """Khởi chạy Google Chrome hoặc Microsoft Edge native trên Windows qua lõi dùng chung."""
+        browser = _shared_launch_native_browser(p, headless=False)
+        self.log("Đã mở trình duyệt Chrome/Edge thành công ✅")
+        return browser
 
     def _extract_records_from_grid(self, page):
         """Quét danh sách maGD và STT trên bảng hiện tại."""
@@ -998,32 +960,22 @@ class ClientRPAGui:
 
                         self.log(f"📂 Đang gộp 2 danh sách Excel ({rows_da} dòng đã đề nghị + {rows_chua} dòng chưa đề nghị)...")
                         try:
-                            df_da = _read_excel_preserving_ma_lk(tmp_da)
+                            df_da = read_excel_preserving_ma_lk_safe(tmp_da)
                         except Exception:
                             df_da = pd.DataFrame()
                         try:
-                            df_chua = _read_excel_preserving_ma_lk(tmp_chua)
+                            df_chua = read_excel_preserving_ma_lk_safe(tmp_chua)
                         except Exception:
                             df_chua = pd.DataFrame()
 
                         df_merged = pd.concat([df_da, df_chua], ignore_index=True).dropna(how="all")
-                        key_col_m = next((c for c in ["Mã liên kết", "MA_LK", "MÃ LIÊN KẾT", "MÃ_LK", "Ma_LK", "Mã LK"] if c in df_merged.columns), None)
+                        key_col_m = find_listbh_key_col_safe(df_merged)
                         if key_col_m:
-                            df_merged["_dedup_lk"] = df_merged[key_col_m].fillna("").astype(str).str.strip().str.replace("_CC", "/CC", regex=False).str.upper()
+                            df_merged["_dedup_lk"] = df_merged[key_col_m].apply(lambda x: normalize_ma_lk_cc(x).upper())
                             df_merged = df_merged[df_merged["_dedup_lk"].str.len() > 0]
                             df_merged = df_merged.drop_duplicates(subset=["_dedup_lk"], keep="first").drop(columns=["_dedup_lk"])
                         row_count = len(df_merged)
-                        try:
-                            with pd.ExcelWriter(dest_final, engine="openpyxl") as writer:
-                                df_merged.to_excel(writer, index=False, sheet_name="Sheet1")
-                                ws = writer.sheets["Sheet1"]
-                                lk_cols = [idx + 1 for idx, col_name in enumerate(df_merged.columns) if str(col_name).strip().lower() in {"ma_lk", "mã liên kết", "mã_lk", "ma lk"}]
-                                for col_idx in lk_cols:
-                                    for row in ws.iter_rows(min_row=2, min_col=col_idx, max_col=col_idx, values_only=False):
-                                        if isinstance(row[0].value, str):
-                                            row[0].number_format = "@"
-                        except Exception:
-                            df_merged.to_excel(dest_final, index=False)
+                        write_df_preserving_text_excel_safe(df_merged, dest_final)
                         self.log(f"Gộp file hoàn tất -> {dest_final} ({row_count} dòng dữ liệu) ✅")
 
                     context.storage_state(path=SESSION_FILE)
@@ -1064,84 +1016,6 @@ class ClientRPAGui:
             self.is_running = False
             self.btn_flow_b.configure(state=tk.NORMAL)
             self.btn_flow_c.configure(state=tk.NORMAL)
-
-    def _launch_native_browser(self, p):
-        try:
-            return p.chromium.launch(
-                headless=False,
-                channel="chrome",
-                args=["--start-maximized", "--disable-infobars", "--disable-blink-features=AutomationControlled"]
-            )
-        except Exception:
-            return p.chromium.launch(
-                headless=False,
-                args=["--start-maximized", "--disable-infobars", "--disable-blink-features=AutomationControlled"]
-            )
-
-    def _extract_records_from_grid(self, page):
-        return page.evaluate("""() => {
-            const rows = Array.from(document.querySelectorAll("#gvDSKetQuaGuiHoso tr[id*='DXDataRow'], #gvDSKetQuaGuiHoso tr.dxgvDataRow_EIS, #gvDSKetQuaGuiHoso tr.dxgvDataRow"));
-            return rows.map((r, idx) => {
-                let maGD = '';
-                const onclickAttr = r.getAttribute('onclick') || '';
-                const match = onclickAttr.match(/['"]([^'"]+)['"]/);
-                if (match) maGD = match[1];
-                
-                const link = r.querySelector('a, span[onclick], td[onclick], input[type="checkbox"]');
-                if (!maGD && link) {
-                    const lClick = link.getAttribute('onclick') || '';
-                    const m2 = lClick.match(/['"]([^'"]+)['"]/);
-                    if (m2) maGD = m2[1];
-                    else maGD = link.value || link.textContent.trim();
-                }
-                
-                if (!maGD) {
-                    const rowId = r.getAttribute('id') || '';
-                    maGD = rowId;
-                }
-                
-                return {
-                    stt: idx + 1,
-                    maGD: maGD
-                };
-            });
-        }""")
-
-    def _download_direct_record(self, page, ma_gd, stt, temp_dir):
-        try:
-            portal_base = self.portal_url.get().strip().rstrip('/') if hasattr(self, 'portal_url') else "https://gdbhyt.baohiemxahoi.gov.vn"
-            url = f"{portal_base}/DanhSachKetQuaGuiHosoQD130/ExportChiTietLoi?maGD={ma_gd}"
-            with page.expect_download(timeout=45000) as dl_info:
-                page.evaluate(f"""() => {{
-                    const a = document.createElement('a');
-                    a.href = '{url}';
-                    a.download = '';
-                    document.body.appendChild(a);
-                    a.click();
-                    a.remove();
-                }}""")
-            download = dl_info.value
-            dest_path = os.path.join(temp_dir, f"err_{stt}_{int(time.time()*1000)}.xlsx")
-            download.save_as(dest_path)
-            self.log(f"  -> Tải trực tiếp thành công bản ghi #{stt} ✅")
-            return dest_path
-        except Exception as e:
-            try:
-                with page.expect_download(timeout=30000) as dl_info:
-                    page.evaluate(f"""() => {{
-                        const rows = Array.from(document.querySelectorAll("#gvDSKetQuaGuiHoso tr[id*='DXDataRow'], #gvDSKetQuaGuiHoso tr.dxgvDataRow"));
-                        if (rows[{stt-1}]) {{
-                            const link = rows[{stt-1}].querySelector('a, span[onclick], td[onclick]');
-                            if (link) link.click();
-                        }}
-                    }}""")
-                download = dl_info.value
-                dest_path = os.path.join(temp_dir, f"err_{stt}_{int(time.time()*1000)}.xlsx")
-                download.save_as(dest_path)
-                return dest_path
-            except Exception as e2:
-                self.log(f"  -> Không thể tải bản ghi #{stt}: {e2}")
-        return None
 
     def start_flow_c(self):
         import threading
@@ -1292,12 +1166,16 @@ class ClientRPAGui:
 
             # Gom file
             merged_file = os.path.join(TEMP_DIR, "HoSoLoiChiTiet.xlsx")
-            files = glob.glob(os.path.join(TEMP_DIR, "err_*.xlsx")) + glob.glob(os.path.join(TEMP_DIR, "err_*.xls"))
+            files = [
+                f for f in glob.glob(os.path.join(TEMP_DIR, "*.xlsx"))
+                if not os.path.basename(f).startswith("~$")
+                and os.path.abspath(f) != os.path.abspath(merged_file)
+            ]
             all_dfs = []
             for f in files:
                 try:
                     if os.path.getsize(f) > 0:
-                        df_item = _read_excel_preserving_ma_lk(f)
+                        df_item = read_excel_preserving_ma_lk_safe(f)
                         if not df_item.empty:
                             col_map = {}
                             for c in df_item.columns:
@@ -1319,38 +1197,13 @@ class ClientRPAGui:
                 comb = pd.concat(all_dfs, ignore_index=True)
                 for col in comb.columns:
                     if str(col).strip().lower() in {"ma_lk", "mã liên kết", "mã_lk", "ma lk", "so_seri"}:
-                        comb[col] = comb[col].map(
-                            lambda x: "" if x is None or (isinstance(x, float) and pd.isna(x)) else re.sub(r"_cc", "/CC", str(x).strip(), flags=re.IGNORECASE)
-                        )
+                        comb[col] = comb[col].map(normalize_ma_lk_cc)
                 ignore_dedup = {"STT", "TT", "MA_GD", "MÃ GD", "MAGD"}
                 subset_cols = [c for c in comb.columns if str(c).strip().upper() not in ignore_dedup]
                 if not subset_cols:
                     subset_cols = list(comb.columns)
                 comb = comb.drop_duplicates(subset=subset_cols, keep="first").reset_index(drop=True)
-                tmp_merged = f"{merged_file}.{os.getpid()}.tmp.xlsx"
-                try:
-                    try:
-                        with pd.ExcelWriter(tmp_merged, engine="openpyxl") as writer:
-                            comb.to_excel(writer, index=False, sheet_name="Sheet1")
-                            ws = writer.sheets["Sheet1"]
-                            hdrs = next(ws.iter_rows(min_row=1, max_row=1, values_only=False), [])
-                            lk_cols = [
-                                idx + 1 for idx, h_cell in enumerate(hdrs)
-                                if str(h_cell.value or "").strip().lower() in {"ma_lk", "mã liên kết", "mã_lk", "ma lk", "so_seri"}
-                            ]
-                            for col_idx in lk_cols:
-                                for row in ws.iter_rows(min_row=2, min_col=col_idx, max_col=col_idx, values_only=False):
-                                    if isinstance(row[0].value, str):
-                                        row[0].number_format = "@"
-                    except Exception:
-                        comb.to_excel(tmp_merged, index=False)
-                    os.replace(tmp_merged, merged_file)
-                finally:
-                    if os.path.exists(tmp_merged):
-                        try:
-                            os.remove(tmp_merged)
-                        except Exception:
-                            pass
+                write_df_preserving_text_excel_safe(comb, merged_file)
                 self.log(f"Tổng hợp thành công {len(comb)} dòng lỗi chi tiết vào {merged_file} ✅")
             else:
                 self.log("Không có gói lỗi nào được tải về trong khoảng ngày này.")

@@ -1121,6 +1121,10 @@
                        (r.ma_the && r.ma_the.toLowerCase().includes(query)) ||
                        (r.maloi && r.maloi.toLowerCase().includes(query)) ||
                        (r.motaloi && r.motaloi.toLowerCase().includes(query)) ||
+                       (r.ten_dich_vu && r.ten_dich_vu.toLowerCase().includes(query)) ||
+                       (r.nguoi_thuc_hien && r.nguoi_thuc_hien.toLowerCase().includes(query)) ||
+                       (r.khoa_thuc_hien && r.khoa_thuc_hien.toLowerCase().includes(query)) ||
+                       (r.ten_khoa && r.ten_khoa.toLowerCase().includes(query)) ||
                        (r.root_cause && r.root_cause.toLowerCase().includes(query)) ||
                        (r.resolution && r.resolution.toLowerCase().includes(query)) ||
                        (r.note && r.note.toLowerCase().includes(query));
@@ -1227,7 +1231,23 @@
             const ttStr = (r.tong_tien && r.tong_tien > 0) ? new Intl.NumberFormat('vi-VN').format(r.tong_tien) + ' đ' : '-';
             const tbStr = (r.tien_bhyt && r.tien_bhyt > 0) ? new Intl.NumberFormat('vi-VN').format(r.tien_bhyt) + ' đ' : '-';
 
+            let roleBadge = '';
+            if (r.dept_role === 'Khoa thực hiện') {
+                roleBadge = `<div style="margin-top:4px;"><span style="display:inline-block; padding:2px 6px; border-radius:4px; font-size:11px; font-weight:600; background:rgba(20,184,166,0.15); color:#2dd4bf;">Khoa thực hiện</span> <span style="font-size:11px; color:var(--text-secondary);">(ĐTrị: ${r.ten_khoa || '-'})</span></div>`;
+            } else if (r.khoa_thuc_hien && r.khoa_thuc_hien !== r.ten_khoa) {
+                roleBadge = `<div style="margin-top:4px;"><span style="display:inline-block; padding:2px 6px; border-radius:4px; font-size:11px; font-weight:600; background:rgba(59,130,246,0.15); color:#60a5fa;">Khoa điều trị</span> <span style="font-size:11px; color:#2dd4bf;">(TH: ${r.khoa_thuc_hien})</span></div>`;
+            }
+
             let errorInfo = r.motaloi || '';
+            if (r.ten_dich_vu || r.khoa_thuc_hien || r.nguoi_thuc_hien) {
+                errorInfo += `
+                    <div style="margin-top:6px; padding:6px 10px; background:rgba(20,184,166,0.08); border-left:3px solid #14b8a6; border-radius:4px; font-size:12px; line-height:1.4;">
+                        ${r.ten_dich_vu ? `<div><strong>Dịch vụ:</strong> ${r.ten_dich_vu}</div>` : ''}
+                        ${(r.ngay_yl || r.ngay_kq) ? `<div><strong>Ngày YL:</strong> ${r.ngay_yl || '-'} | <strong>KQ:</strong> ${r.ngay_kq || '-'}</div>` : ''}
+                        ${(r.nguoi_thuc_hien || r.khoa_thuc_hien) ? `<div><strong>Người TH:</strong> ${r.nguoi_thuc_hien || '-'} — <strong>Khoa TH:</strong> <span style="color:#2dd4bf; font-weight:600;">${r.khoa_thuc_hien || '-'}</span></div>` : ''}
+                    </div>
+                `;
+            }
             if (r.maloi && (r.root_cause || r.resolution)) {
                 errorInfo += `
                     <div style="margin-top:6px; padding:6px 10px; background:rgba(255,255,255,0.02); border-left:3px solid var(--primary); border-radius:4px; font-size:12px; line-height:1.4;">
@@ -1239,7 +1259,7 @@
 
             tr.innerHTML = `
                 <td style="font-weight:700; color:var(--text-secondary);">${startIdx + idx + 1}</td>
-                <td><strong>${r.ma_lk}</strong></td>
+                <td><strong>${r.ma_lk}</strong>${roleBadge}</td>
                 <td>${r.ma_y_te || '<span style="color:var(--text-secondary); font-style:italic;">Trống</span>'}</td>
                 <td>${r.ho_ten}</td>
                 <td><code style="background:rgba(255,255,255,0.05); padding:2px 6px; border-radius:4px; font-size:13px;">${r.ma_the}</code></td>

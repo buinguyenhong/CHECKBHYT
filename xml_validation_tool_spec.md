@@ -37,7 +37,7 @@ sequenceDiagram
     Service->>SQLiteVal: Tạo bản ghi ValRun (Status: RUNNING)
     loop Theo từng lô MA_LK (Chunk: 50 ca)
         Service->>Adapter: Yêu cầu lấy dữ liệu XML cho lô MA_LK
-        Adapter->>SQLServer: SELECT * FROM dbo.XML1_CV130..XML15_CV130 WHERE MA_LK IN (...) (Chỉ Đọc)
+        Adapter->>SQLServer: SELECT cols (Column Projection) FROM dbo.XML1_CV130..XML15_CV130 WITH (NOLOCK) WHERE MA_LK IN (?,...)
         SQLServer-->>Adapter: Trả về dữ liệu các bảng XML
         Adapter-->>Service: Dữ liệu XML thô
         Service->>SQLiteVal: Lưu ValCaseSnapshot (Snapshot dữ liệu)

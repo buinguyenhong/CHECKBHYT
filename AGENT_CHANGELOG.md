@@ -56,6 +56,87 @@ Nguyên tắc:
 
 ## Nhật ký thay đổi
 
+## 2026-12-09 11:05 - Antigravity (Tự Động Hóa Tra Cứu Mã Máy `XML3_CV130`, Xuất Excel 4 Sheet & Hiển Thị Song Song 2 Khoa)
+
+### Mục tiêu
+- Thay thế hoàn toàn quy trình chạy script SQL tra cứu `MA_MAY` thủ công (`XML3_CV130` + `XML1_CV130` + `NhanVien` + `DM_PhongBan` trên `eHospital_ThienHanh`) và công thức `COUNTIFS`/`INDEX-MATCH` trên Excel bằng quy trình tự động 100% trong CheckBHYT.
+- Chuẩn hóa file xuất danh sách lỗi `DANH_SACH_KEM_LOI_*.xlsx` thành 4 sheet (`Lỗi chung` điền giá trị trực tiếp, `Vi tính`, `Lỗi thầu thuốc`, `Tra cứu`).
+- Hiển thị lỗi song song ở cả 2 khoa: Khoa điều trị (`ten_khoa`) và Khoa thực hiện (`khoa_thuc_hien`).
+- Bổ sung định nghĩa hướng dẫn cho các nhóm lỗi phổ biến thực tế (`MA_MAY`, `MA_DOITUONG_KCB`, `MA_THE_BHYT`).
+
+### Thay đổi
+- `web_app/models.py` & `web_app/main.py`:
+  - Bổ sung 8 cột chi tiết dịch vụ (`ma_dich_vu`, `ten_dich_vu`, `ngay_yl`, `ngay_th_yl`, `ngay_kq`, `nguoi_thuc_hien`, `khoa_thuc_hien` có index, `ma_may`) vào cả `Record` và `ErrorHistoryArchive`, kèm auto-migration `ALTER TABLE` chạy trước `deduplicate_database_records()` khi khởi động.
+  - Seed thêm 3 định nghĩa lỗi `MA_MAY`, `MA_DOITUONG_KCB`, `MA_THE_BHYT` vào `error_definitions` và hỗ trợ khớp từ khóa tiếng Việt `"MÃ MÁY"` cho `MA_MAY`.
+- `web_app/services/ma_may_lookup_service.py` (tệp mới):
+  - `parse_ma_may_error_info()`: nhận diện lỗi mã máy và trích xuất `ma_dich_vu`, `stt` (`Chi tiết thứ <N>`), cờ `is_format_error`.
+  - `query_ma_may_details_from_his()`: truy vấn Read-Only (`WITH (NOLOCK)`) theo lô parameterized trên `eHospital_ThienHanh` (có fallback sang `xml_db_config` nếu bảng XML tách DB).
+  - `match_lookup_rows_to_records()`: khớp chính xác 2 tầng theo `(MA_LK, MA_DICH_VU, STT)` và fallback tuần tự `COUNTIFS`.
+  - `enrich_ma_may_records()`: điều phối tra cứu, lưu DB và đồng bộ `ErrorHistoryArchive`.
+  - `classify_loi_sheet()` & `write_loi_4sheet_excel()`: tách 4 sheet chuẩn (`Lỗi chung` 17 cột điền giá trị trực tiếp sắp theo `Ngày ra viện -> MA_LK -> Ngày y lệnh`, `Vi tính`, `Lỗi thầu thuốc`, `Tra cứu` 11 cột khóa Text `@` cho `MA_LK`, `MA_BN`, `NGAY_YL`, `NGAY_TH_YL`, `NGAY_KQ`).
+- `web_app/services/compare_service.py`:
+  - Cập nhật `sync_archive_error()` đồng bộ 8 cột chi tiết dịch vụ sang `ErrorHistoryArchive`, thêm `MA_MAY`, `MÃ MÁY`, `MA_DOITUONG_KCB`, `MA_THE_BHYT` vào `KEYWORDS`.
+- `web_app/main.py`:
+  - Tích hợp tự động `_enrich_ma_may_safe()` vào `run_sync_in_background`, `upload_loi`, `compare_records` (bao gồm Luồng C `import-to-system` & `upload-and-reconcile`) và `export_loi_list`.
+  - Thêm API `POST /api/records/admin/loi/enrich-ma-may`.
+  - Mở rộng `GET /api/departments/unique`, `GET /api/records/dept`, `GET /api/records/dept/stats`, `GET /api/export/dept/loi` và các API `/api/archive/*` lọc theo `or_(ten_khoa == dept, khoa_thuc_hien == dept)` để hiển thị ở cả 2 khoa.
+- `web_app/templates/admin.html` & `web_app/templates/department.html`:
+  - Tab 3 Admin: thêm nút `🔍 Tra cứu Mã máy SQL`, bộ lọc `Khoa thực hiện`, tìm kiếm theo tên DV/người TH/khoa TH, và hiển thị chi tiết dịch vụ dưới mô tả lỗi.
+  - Màn hình Khoa: hiển thị badge vai trò (`Khoa điều trị` / `Khoa thực hiện`) và khối chi tiết dịch vụ/người thực hiện/khoa thực hiện.
+- `tests/test_safety_and_regression.py`:
+  - Thêm `test_ma_may_lookup_matching_4sheet_export_and_dual_department()`.
+
+### Nghiệp vụ ảnh hưởng
+- Loại bỏ hoàn toàn bước chạy SQL tra cứu thủ công và ghép hàm Excel sau mỗi đợt xuất lỗi.
+- Cả Khoa điều trị và Khoa thực hiện đều thấy và theo dõi được các lỗi Mã máy phát sinh thuộc trách nhiệm của mình.
+
+### Kiểm tra
+- `.\.venv\Scripts\python.exe -m py_compile web_app/models.py web_app/main.py web_app/services/compare_service.py web_app/services/ma_may_lookup_service.py` $\rightarrow$ PASSED.
+- Kiểm chứng khởi động import `web_app/main.py` trên `web_app/app_state.db` (auto-migration + seed `MA_MAY`, `MA_DOITUONG_KCB`, `MA_THE_BHYT`) $\rightarrow$ PASSED (0 lỗi).
+- `.\.venv\Scripts\python.exe tests\test_xml_v2.py` $\rightarrow$ 10/10 PASSED.
+- `.\.venv\Scripts\python.exe tests\test_safety_and_regression.py` $\rightarrow$ 13/13 PASSED.
+- `.\.venv\Scripts\python.exe tests\test_validation_integration.py` $\rightarrow$ PASSED.
+
+### Lưu ý cho phiên sau
+- Nếu trường `HoChieu` trong bảng `NhanVien` của HIS có một số bác sĩ/KTV chưa khớp với `NGUOI_THUC_HIEN` trong `XML3_CV130`, cột `NGUOI_THUC_HIEN` sẽ tự fallback giữ lại mã CCHN gốc từ XML3 để không bị trống dữ liệu.
+
+## 2026-12-09 09:35 - Antigravity (Dọn Rác, Gỡ Mã Nguồn Legacy, Hợp Nhất Lõi RPA Dùng Chung & Chuẩn Hóa Tài Liệu)
+
+### Mục tiêu
+- Chuẩn hóa, đồng bộ 100% bộ tài liệu dự án (`Project.md`, `INSTALL_WEB.md`, `xml_validation_tool_spec.md`, `AGENT_CHANGELOG.md`) với mã nguồn thực tế.
+- Dọn sạch các tệp rác dung lượng lớn, các bản DB tạo nhầm/rỗng và mã nguồn legacy không còn cần thiết cho máy chủ LAN WebApp.
+- Xử lý triệt để tình trạng trùng lặp mã nguồn trên cả `web_app/main.py` lẫn 3 mô-đun RPA (`portal_automation.py`, `downloader_server.py`, `client_agent.py`), giữ nguyên toàn bộ cơ chế xác thực/bảo mật hiện tại theo chỉ định của người dùng.
+
+### Thay đổi
+- **Dọn rác, xóa mã nguồn cũ & cập nhật cấu hình gói (giải phóng ~515 MB):**
+  - Xóa tệp rác/tạm ở thư mục gốc và `web_app/`: `full_source.txt` (~99.9 MB), `test_temp.db`, `web_app_server.log`, `app_state.db` (bản trùng tại gốc — giữ nguyên `web_app/app_state.db` và `web_app/xml_validation_v2.db`), `web_app/bhyt.db` (0 bytes), `web_app/checkbhyt.db` (0 bytes).
+  - Xóa các thư mục build/tạm/nháp: `build/` (57.4 MB), `dist/` (357.1 MB), `browser_session/`, `downloaded_temp/`, `uploaded_files/` (thư mục rỗng ở gốc), `scratch/`.
+  - Xóa mã nguồn bản Desktop PySide6 cũ (`main.py`, `main02022026.py`, `KiemTraGuiBHYT.spec`) và mô-đun XML Validator V1 đã thay thế (`web_app/xml_validator/`).
+  - Tinh gọn `requirements.txt` còn 12 gói thực dùng cho WebApp & RPA (`fastapi`, `uvicorn`, `jinja2`, `python-multipart`, `sqlalchemy`, `pandas`, `openpyxl`, `pyodbc`, `playwright`, `ddddocr`, `httpx`, `requests`), loại bỏ `PySide6`, `pyperclip`, `pyinstaller`, `watchdog`, `lxml`.
+  - Cập nhật `.gitignore` bổ sung `web_app/cache_sql/`, `web_app/exports/`, `portal_downloader/browser_session/`, `portal_downloader/downloads/`, `portal_downloader/output/`, `portal_downloader/tool_config.json`.
+- **Chuẩn hóa đường dẫn `BASE_DIR` & Làm sạch `web_app/main.py`:**
+  - `web_app/database.py`: Cố định `DB_FILE` theo `os.path.dirname(os.path.abspath(__file__))` (`web_app/app_state.db`) để tránh phát sinh DB phụ khi chạy ngoài thư mục `web_app/`.
+  - `web_app/main.py`: Cố định `BASE_DIR` và `UPLOAD_DIR = os.path.join(BASE_DIR, "uploaded_files")`; gộp 2 khối auto-migration SQLite trùng lặp thành 1 khối duy nhất; gỡ bỏ ~210 dòng XML Validator V1 (9 route `/api/admin/xml-validator/*`); xóa route `GET /api/client/download-runner` bị khai báo trùng lặp ở đầu file và cập nhật route còn lại nén trong RAM kèm tệp lõi `portal_automation.py` (loại trừ `browser_session`, `downloaded_temp`, `client_config.json`).
+- **Hợp nhất lõi RPA dùng chung (3 nơi $\rightarrow$ 1 lõi):**
+  - `web_app/services/portal_automation.py`: Nâng cấp `PortalAutomationService` nhận cấu hình đường dẫn (`session_file`, `upload_dir`, `temp_error_dir`, `captcha_manager`, `default_log_func`), bổ sung các helper đọc/ghi/gộp Excel bảo toàn `MA_LK` và chuẩn hóa `_CC` $\rightarrow$ `/CC` (`read_excel_preserving_ma_lk_safe`, `write_df_preserving_text_excel_safe`, `find_listbh_key_col_safe`, `normalize_ma_lk_cc`) có fallback độc lập khi chạy ngoài `web_app`, và đảm bảo `merge_excel_files` tự loại trừ file đầu ra nếu nằm cùng thư mục tải.
+  - `portal_downloader/downloader_server.py`: Rút gọn từ 1.351 dòng xuống ~245 dòng bằng cách import và ủy quyền toàn bộ luồng Playwright/OCR/Excel cho `PortalAutomationService` & `CaptchaManager` từ `web_app/services/portal_automation.py`.
+  - `client_runner/client_agent.py` & `client_runner/Chay_RPA_May_Tram.bat`: Xóa 3 method trùng lặp/ghi đè cũ (`_launch_native_browser`, `_extract_records_from_grid`, `_download_direct_record`), tái sử dụng các helper Excel/browser từ lõi `portal_automation.py` (sửa lỗi Luồng C không gộp được tệp `STT_*.xlsx`), cố định đường dẫn theo `BASE_DIR`, và sửa `Chay_RPA_May_Tram.bat` khởi chạy trực tiếp `client_agent.py`.
+- **Đồng bộ Tài liệu Kiến thức:**
+  - Cập nhật `Project.md` (gỡ tham chiếu PySide6/V1, đồng bộ Mục 6 logic phòng khám ngoại trú, đồng bộ Mục 12.9 `BASE_DIR`, Mục 19.2 lõi RPA dùng chung, và sửa Mục 20.1 từ `DELETE` sang `WAL` mode cho khớp `database.py`), `INSTALL_WEB.md` (`requirements.txt` tinh gọn), và `xml_validation_tool_spec.md` (sơ đồ Column Projection `WITH (NOLOCK)`).
+
+### Nghiệp vụ ảnh hưởng
+- Không làm thay đổi hành vi đối soát Nhánh A, XML Validator V2 Nhánh B, hay quy trình vận hành của Luồng B/C trên WebApp, Local Downloader và Client Runner; khắc phục thêm lỗi Luồng C trên `client_runner/client_agent.py` khi gộp các tệp `STT_*.xlsx` và sửa script `Chay_RPA_May_Tram.bat` cho gói máy trạm độc lập.
+
+### Kiểm tra
+- `py_compile` cho 5 tệp Python đã sửa (`web_app/database.py`, `web_app/main.py`, `web_app/services/portal_automation.py`, `portal_downloader/downloader_server.py`, `client_runner/client_agent.py`) $\rightarrow$ PASSED.
+- Kiểm chứng import `web_app/main.py` từ thư mục gốc (xác nhận không phát sinh `app_state.db` hay `uploaded_files/` ở gốc), import `portal_downloader/downloader_server.py`, import `client_runner/client_agent.py` (không còn method trùng lặp), kiểm tra nội dung `CheckBHYT_Client_Runner.zip` và import độc lập `portal_automation.py` $\rightarrow$ PASSED.
+- `.\.venv\Scripts\python.exe tests\test_xml_v2.py` $\rightarrow$ 10/10 tests PASSED.
+- `.\.venv\Scripts\python.exe tests\test_safety_and_regression.py` $\rightarrow$ 12/12 tests PASSED.
+- `.\.venv\Scripts\python.exe tests\test_validation_integration.py` $\rightarrow$ PASSED.
+
+### Lưu ý cho phiên sau
+- Theo yêu cầu người dùng, các hạng mục liên quan đến bảo mật (ký số session cookie `checkbh_session`, ẩn thông tin mặc định cổng BHYT trong mã nguồn) vẫn được giữ nguyên chưa thay đổi.
+
 ## 2026-11-17 10:36 - Antigravity (Rà Soát & Chuẩn Hóa Toàn Bộ Luồng C: `_CC` -> `/CC`, Bảo Toàn Số `0` Cuối & Khử Trùng Khác `MA_GD`)
 - **Mục tiêu:** Rà soát toàn diện Luồng tải C (gộp các gói lỗi `ExportExcelKPG_New` thành `HoSoLoiChiTiet.xlsx`, upload & đối soát, xuất Excel) đảm bảo mọi trường hợp `MA_LK` có hậu tố `_CC`/`_cc` đều được chuyển về `/CC` và mọi mã có số `0` ở cuối (kể cả dạng `26.037040/CC`) được bảo toàn xuyên suốt.
 - **Thay đổi chi tiết:**

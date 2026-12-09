@@ -11,6 +11,8 @@ env/
 # Local app runtime data
 config.json
 cache_sql/
+web_app/cache_sql/
+web_app/exports/
 
 # PyInstaller build outputs
 build/
@@ -37,19 +39,19 @@ Thumbs.db
 uploaded_files/
 web_app/uploaded_files/
 
-# XML Validator runtime data (Input/Output folders contain patient data, not code)
-web_app/xml_validator/Input/
-web_app/xml_validator/Output/
-web_app/xml_validator/validator.log
+# XML Validator V2 config (contains server/db settings)
 web_app/xml_validator_v2/xml_db_config.json
 
-# Browser automation session (cookies / storage state)
+# Browser automation session & local downloader runtime
 web_app/browser_session/
 client_runner/browser_session/
 client_runner/downloaded_temp/
 client_runner/client_config.json
+portal_downloader/browser_session/
+portal_downloader/downloads/
+portal_downloader/output/
+portal_downloader/tool_config.json
 full_source.txt
 
 # Scratch scripts and temporary files
-scratch/*
-!scratch/test_reports.py
+scratch/

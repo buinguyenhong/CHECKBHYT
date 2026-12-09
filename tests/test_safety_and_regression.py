@@ -625,6 +625,121 @@ def test_flow_c_merge_cc_and_trailing_zero_preservation():
         assert ("26.037040/CC", "s", "@") in vals
 
 
+def test_ma_may_lookup_matching_4sheet_export_and_dual_department():
+    """
+    Xác thực:
+    - parse_ma_may_error_info trích xuất đúng MA_DICH_VU và STT từ MOTALOI.
+    - match_lookup_rows_to_records khớp chính xác từng dòng (kể cả trùng MA_LK + MA_DICH_VU và _CC -> /CC).
+    - write_loi_4sheet_excel tách đúng 4 sheet (Lỗi chung, Vi tính, Lỗi thầu thuốc, Tra cứu), điền giá trị trực tiếp và khóa Text '@'.
+    - Truy vấn song song 2 khoa (ten_khoa OR khoa_thuc_hien) hiển thị đúng ở cả Khoa điều trị và Khoa thực hiện.
+    """
+    import tempfile
+    import datetime
+    import openpyxl
+    from sqlalchemy import create_engine, or_
+    from sqlalchemy.orm import sessionmaker
+    from models import Base, Record
+    from services.ma_may_lookup_service import (
+        parse_ma_may_error_info,
+        format_xml_datetime_str,
+        classify_loi_sheet,
+        match_lookup_rows_to_records,
+        write_loi_4sheet_excel,
+    )
+
+    p1 = parse_ma_may_error_info("XML3", "Chi tiết thứ 8: DVKT 01.0135.0209 thuộc danh mục DANH SÁCH DVKT PHẢI CÓ MÃ MÁY ĐI KÈM")
+    assert p1 == {"ma_dich_vu": "01.0135.0209", "stt": 8, "is_format_error": False}
+    p2 = parse_ma_may_error_info("XML3", "Chi tiết thứ 3: MA_MAY không đúng định dạng")
+    assert p2 == {"ma_dich_vu": "", "stt": 3, "is_format_error": True}
+    assert parse_ma_may_error_info("XML8", "TOMTAT_KQ không được để trống") is None
+    assert format_xml_datetime_str("202612040949") == "04/12/2026 09:49"
+
+    assert classify_loi_sheet("XML2", "XML2 STT 1 T_BNCCT 9757.13 chưa đúng với T_BNCCT tính được = 9757.12") == "Vi tính"
+    assert classify_loi_sheet("XML3", "Chi tiết thứ 3: TT_THAU sai định dạng quy định") == "Lỗi thầu thuốc"
+    assert classify_loi_sheet("XML3", "Chi tiết thứ 1: DVKT 20.0080.0135 thuộc danh mục PHẢI CÓ MÃ MÁY") == "Lỗi chung"
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine)
+    SessionLocalMem = sessionmaker(bind=engine)
+    db = SessionLocalMem()
+    try:
+        r1 = Record(
+            ma_lk="26.050164_CC", ho_ten="BN A", ma_the="DN1", ten_khoa="Khoa Nội",
+            ma_y_te="26162936", ngay_ra_vien=datetime.date(2026, 12, 1),
+            ngay_doi_soat=datetime.date(2026, 12, 8), type_group="LOI", status="PENDING",
+            maloi="XML3", motaloi="Chi tiết thứ 8: DVKT 01.0281.1510 thuộc danh mục DANH SÁCH DVKT PHẢI CÓ MÃ MÁY ĐI KÈM",
+        )
+        r2 = Record(
+            ma_lk="26.050164_CC", ho_ten="BN A", ma_the="DN1", ten_khoa="Khoa Nội",
+            ma_y_te="26162936", ngay_ra_vien=datetime.date(2026, 12, 1),
+            ngay_doi_soat=datetime.date(2026, 12, 8), type_group="LOI", status="PENDING",
+            maloi="XML3", motaloi="Chi tiết thứ 12: DVKT 01.0281.1510 thuộc danh mục DANH SÁCH DVKT PHẢI CÓ MÃ MÁY ĐI KÈM",
+        )
+        r_vt = Record(
+            ma_lk="TN.2612.0015567", ho_ten="BN B", ma_the="HT1", ten_khoa="PK Nội 6",
+            ma_y_te="26102698", ngay_ra_vien=datetime.date(2026, 12, 8),
+            ngay_doi_soat=datetime.date(2026, 12, 8), type_group="LOI", status="PENDING",
+            maloi="XML2", motaloi="XML2 STT 1 T_BNCCT 9757.13 chưa đúng với T_BNCCT tính được = 9757.12",
+        )
+        r_thau = Record(
+            ma_lk="26.053840", ho_ten="BN C", ma_the="DK1", ten_khoa="Khoa Nội",
+            ma_y_te="26174649", ngay_ra_vien=datetime.date(2026, 12, 7),
+            ngay_doi_soat=datetime.date(2026, 12, 8), type_group="LOI", status="PENDING",
+            maloi="XML3", motaloi="Chi tiết thứ 3: TT_THAU sai định dạng quy định",
+        )
+        db.add_all([r1, r2, r_vt, r_thau])
+        db.commit()
+
+        lookup_rows = [
+            {
+                "STT": 8, "MA_LK": "26.050164/CC", "HO_TEN": "BN A", "MA_BN": "26162936",
+                "MA_DICH_VU": "01.0281.1510", "TEN_DICH_VU": "Đường máu mao mạch (lần 1)",
+                "NGAY_YL": "01/12/2026 07:10", "NGAY_TH_YL": "01/12/2026 07:15", "NGAY_KQ": "01/12/2026 07:20",
+                "NGUOI_THUC_HIEN": "BS Nguyễn Văn A", "TenPhongBan": "Khoa Nội soi", "MA_MAY": "",
+            },
+            {
+                "STT": 12, "MA_LK": "26.050164/CC", "HO_TEN": "BN A", "MA_BN": "26162936",
+                "MA_DICH_VU": "01.0281.1510", "TEN_DICH_VU": "Đường máu mao mạch (lần 2)",
+                "NGAY_YL": "01/12/2026 14:10", "NGAY_TH_YL": "01/12/2026 14:15", "NGAY_KQ": "01/12/2026 14:20",
+                "NGUOI_THUC_HIEN": "BS Trần Thị B", "TenPhongBan": "Khoa Cấp cứu", "MA_MAY": "",
+            },
+        ]
+        updated = match_lookup_rows_to_records([r1, r2, r_vt, r_thau], lookup_rows)
+        db.commit()
+        assert len(updated) == 2
+        assert r1.ngay_yl == "01/12/2026 07:10" and r1.khoa_thuc_hien == "Khoa Nội soi"
+        assert r2.ngay_yl == "01/12/2026 14:10" and r2.khoa_thuc_hien == "Khoa Cấp cứu"
+
+        # Xác minh hiển thị ở cả 2 khoa: Khoa điều trị (Khoa Nội) và Khoa thực hiện (Khoa Nội soi)
+        noi_recs = db.query(Record).filter(or_(Record.ten_khoa == "Khoa Nội", Record.khoa_thuc_hien == "Khoa Nội")).all()
+        noisoi_recs = db.query(Record).filter(or_(Record.ten_khoa == "Khoa Nội soi", Record.khoa_thuc_hien == "Khoa Nội soi")).all()
+        assert len(noi_recs) == 3  # r1, r2, r_thau
+        assert len(noisoi_recs) == 1 and noisoi_recs[0].id == r1.id
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            out_xlsx = os.path.join(tmpd, "DANH_SACH_KEM_LOI_test.xlsx")
+            write_loi_4sheet_excel([r1, r2, r_vt, r_thau], out_xlsx)
+            wb = openpyxl.load_workbook(out_xlsx, data_only=False)
+            assert wb.sheetnames == ["Lỗi chung", "Vi tính", "Lỗi thầu thuốc", "Tra cứu"]
+
+            ws_chung = wb["Lỗi chung"]
+            hdr_c = [c.value for c in next(ws_chung.iter_rows(min_row=1, max_row=1))]
+            assert "Tên dịch vụ" in hdr_c and "Khoa thực hiện" in hdr_c
+            assert ws_chung.max_row == 3  # 1 header + 2 rows (r1, r2)
+            assert not str(ws_chung.cell(2, hdr_c.index("Tên dịch vụ") + 1).value).startswith("=")
+
+            assert wb["Vi tính"].max_row == 2
+            assert wb["Lỗi thầu thuốc"].max_row == 2
+
+            ws_tc = wb["Tra cứu"]
+            assert ws_tc.max_row == 3
+            for col_idx in (1, 3, 6, 7, 8):  # A, C, F, G, H
+                assert ws_tc.cell(2, col_idx).number_format == "@"
+            wb.close()
+    finally:
+        db.close()
+
+
 if __name__ == "__main__":
     test_sql_safety_source_adapter()
     print("test_sql_safety_source_adapter: PASSED")
@@ -650,4 +765,6 @@ if __name__ == "__main__":
     print("test_multi_month_reconciliation_and_old_month_protection: PASSED")
     test_flow_c_merge_cc_and_trailing_zero_preservation()
     print("test_flow_c_merge_cc_and_trailing_zero_preservation: PASSED")
+    test_ma_may_lookup_matching_4sheet_export_and_dual_department()
+    print("test_ma_may_lookup_matching_4sheet_export_and_dual_department: PASSED")
     print("ALL SAFETY & REGRESSION CHECKS PASSED!")

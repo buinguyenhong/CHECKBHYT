@@ -65,6 +65,14 @@ class Record(Base):
     maloi = Column(String, default="")
     motaloi = Column(String, default="")
     ngay_ra = Column(Date, nullable=True)
+    ma_dich_vu = Column(String, default="")
+    ten_dich_vu = Column(String, default="")
+    ngay_yl = Column(String, default="")
+    ngay_th_yl = Column(String, default="")
+    ngay_kq = Column(String, default="")
+    nguoi_thuc_hien = Column(String, default="")
+    khoa_thuc_hien = Column(String, index=True, default="")
+    ma_may = Column(String, default="")
     note = Column(Text, default="")
     updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
 
@@ -120,6 +128,14 @@ class ErrorHistoryArchive(Base):
 
     maloi = Column(String, index=True, default="")
     motaloi = Column(Text, default="")
+    ma_dich_vu = Column(String, default="")
+    ten_dich_vu = Column(String, default="")
+    ngay_yl = Column(String, default="")
+    ngay_th_yl = Column(String, default="")
+    ngay_kq = Column(String, default="")
+    nguoi_thuc_hien = Column(String, default="")
+    khoa_thuc_hien = Column(String, index=True, default="")
+    ma_may = Column(String, default="")
     ngay_doi_soat = Column(Date, index=True, nullable=False)
     thang_doi_soat = Column(String, index=True, nullable=False)  # Định dạng 'YYYY-MM'
     status = Column(String, index=True, default="PENDING")  # 'PENDING' | 'WAITING_REVIEW' | 'WAITING_RESEND' | 'RESOLVED'

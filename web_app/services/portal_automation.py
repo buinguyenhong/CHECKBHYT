@@ -4,7 +4,9 @@ import re
 import time
 import glob
 import datetime
-from typing import Callable, Optional, Dict, Any, List, Union
+from decimal import Decimal, InvalidOperation
+from io import BytesIO
+from typing import Callable, Optional, Dict, Any, List, Union, Tuple
 import pandas as pd
 
 # Tự động cấu hình mã hóa UTF-8 cho stdout/stderr tránh lỗi charmap trên Windows Server
@@ -66,6 +68,149 @@ def get_portal_logs_since(last_id: int) -> Tuple[List[str], int]:
         return [item["text"] for item in new_entries], new_last_id
 
 
+MA_LK_HEADERS = {"ma_lk", "mã liên kết", "mã_lk", "ma lk", "so_seri"}
+
+
+def normalize_ma_lk_cc(value) -> str:
+    """Chuẩn hóa MA_LK (strip, chuyển _CC/_cc sang /CC)."""
+    try:
+        from services.his_service import chuan_hoa_ma_lk
+        return chuan_hoa_ma_lk(value)
+    except ImportError:
+        if value is None or (isinstance(value, float) and pd.isna(value)) or pd.isna(value):
+            return ""
+        s = str(value).strip()
+        return re.sub(r"_cc", "/CC", s, flags=re.IGNORECASE)
+
+
+def _extract_cell_text_fallback(cell) -> str:
+    val = cell.value
+    if val is None:
+        return ""
+    if cell.data_type in ("s", "str", "inlineStr") or isinstance(val, str):
+        return str(val).strip()
+    if cell.data_type == "n" or isinstance(val, (int, float, Decimal)):
+        fmt = str(getattr(cell, "number_format", "") or "").strip()
+        pos_fmt = fmt.split(";")[0].strip() if fmt else ""
+        if pos_fmt and pos_fmt.lower() != "general" and pos_fmt != "@":
+            m = re.search(r"[0#]\.([0#]+)", pos_fmt)
+            if m and len(m.group(1).rstrip("#")) > 0:
+                min_dec = len(m.group(1).rstrip("#"))
+                try:
+                    return str(Decimal(str(val)).quantize(Decimal("1." + ("0" * min_dec))))
+                except (InvalidOperation, ValueError):
+                    pass
+        if isinstance(val, float) and val.is_integer():
+            return str(int(val))
+        return str(val).strip()
+    if isinstance(val, float) and pd.isna(val):
+        return ""
+    return str(val).strip()
+
+
+def read_excel_preserving_ma_lk_safe(file_source: Union[str, BytesIO, bytes]) -> pd.DataFrame:
+    """Đọc Excel bảo toàn chuỗi và số 0 cuối cột MA_LK; tự fallback độc lập ngoài web_app."""
+    try:
+        from services.excel_service import read_excel_preserving_ma_lk
+        return read_excel_preserving_ma_lk(file_source)
+    except ImportError:
+        pass
+
+    import openpyxl
+    df = pd.read_excel(file_source, dtype=str)
+    if df.empty:
+        return df
+    raw_len = len(df)
+    non_empty_mask = df.notna().any(axis=1)
+    if not non_empty_mask.any():
+        return df.iloc[0:0].copy()
+
+    wb = None
+    try:
+        wb = openpyxl.load_workbook(file_source, read_only=True, data_only=True)
+        ws = wb.active
+        headers = next(ws.iter_rows(min_row=1, max_row=1, values_only=False), [])
+        lk_cols = [
+            (idx, str(h_cell.value or "").strip())
+            for idx, h_cell in enumerate(headers)
+            if str(h_cell.value or "").strip().lower() in MA_LK_HEADERS
+            and str(h_cell.value or "").strip() in df.columns
+        ]
+        if lk_cols:
+            max_idx = max(idx for idx, _ in lk_cols)
+            extracted = {h_name: [] for _, h_name in lk_cols}
+            for row in ws.iter_rows(min_row=2, max_row=raw_len + 1, min_col=1, max_col=max_idx + 1, values_only=False):
+                for idx, h_name in lk_cols:
+                    cell = row[idx] if idx < len(row) else None
+                    extracted[h_name].append(_extract_cell_text_fallback(cell) if cell is not None else "")
+            for _, h_name in lk_cols:
+                vals = extracted[h_name]
+                if len(vals) >= raw_len:
+                    df[h_name] = vals[:raw_len]
+    except Exception:
+        pass
+    finally:
+        if wb is not None:
+            try:
+                wb.close()
+            except Exception:
+                pass
+    return df.loc[non_empty_mask].reset_index(drop=True)
+
+
+def write_df_preserving_text_excel_safe(df: pd.DataFrame, out_path: str) -> None:
+    """Ghi DataFrame ra Excel (atomic) và định dạng Text (@) cho cột MA_LK."""
+    try:
+        from services.excel_service import _write_df_preserving_text_excel
+        _write_df_preserving_text_excel(df, out_path)
+        return
+    except ImportError:
+        pass
+
+    tmp_path = f"{out_path}.{os.getpid()}.tmp.xlsx"
+    try:
+        try:
+            with pd.ExcelWriter(tmp_path, engine="openpyxl") as writer:
+                df.to_excel(writer, index=False, sheet_name="Sheet1")
+                ws = writer.sheets["Sheet1"]
+                header_cells = next(ws.iter_rows(min_row=1, max_row=1, values_only=False), [])
+                lk_cols = [
+                    idx + 1 for idx, h_cell in enumerate(header_cells)
+                    if str(h_cell.value or "").strip().lower() in MA_LK_HEADERS
+                ]
+                if not lk_cols and len(header_cells) > 0:
+                    lk_cols = [1]
+                for col_idx in lk_cols:
+                    for row in ws.iter_rows(min_row=2, min_col=col_idx, max_col=col_idx, values_only=False):
+                        if isinstance(row[0].value, str):
+                            row[0].number_format = "@"
+        except Exception:
+            df.to_excel(tmp_path, index=False)
+        os.replace(tmp_path, out_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+
+def find_listbh_key_col_safe(df: pd.DataFrame) -> Optional[str]:
+    try:
+        from services.excel_service import _find_listbh_columns
+        key_col, _ = _find_listbh_columns(df)
+        return key_col
+    except ImportError:
+        for c in ["Mã liên kết", "MA_LK", "MÃ LIÊN KẾT", "Mã Liên Kết", "MÃ_LK", "Ma_LK", "Mã LK", "SO_SERI"]:
+            if c in df.columns:
+                return c
+        col_map = {str(c).lower(): c for c in df.columns}
+        for c in ["mã liên kết", "ma_lk", "mã_lk", "ma lk"]:
+            if c in col_map:
+                return col_map[c]
+        return None
+
+
 def launch_native_browser(playwright_instance, headless: bool = False):
     """
     Khởi chạy Google Chrome hoặc Microsoft Edge có sẵn trên Windows.
@@ -101,8 +246,6 @@ def launch_native_browser(playwright_instance, headless: bool = False):
 # =========================================================================
 # CAPTCHA MANAGER (AUTO-OCR + REMOTE WORKSTATION CAPTCHA BRIDGE)
 # =========================================================================
-import base64
-import threading
 
 class CaptchaManager:
     def __init__(self):
@@ -142,12 +285,25 @@ class PortalAutomationService:
         base_url: str = "https://gdbhyt.baohiemxahoi.gov.vn/",
         ma_cskcb: str = "66232",
         username: str = "066091019320",
-        password: str = ""
+        password: str = "",
+        session_file: Optional[str] = None,
+        upload_dir: Optional[str] = None,
+        temp_error_dir: Optional[str] = None,
+        captcha_manager: Optional[CaptchaManager] = None,
+        default_log_func: Optional[Callable[[str], None]] = None
     ):
         self.base_url = base_url
         self.ma_cskcb = ma_cskcb
         self.username = username
         self.password = password
+        self.session_file = session_file or SESSION_FILE
+        self.upload_dir = upload_dir or UPLOAD_DIR
+        self.temp_error_dir = temp_error_dir or TEMP_ERROR_DIR
+        self.captcha_mgr = captcha_manager or captcha_mgr
+        self.default_log_func = default_log_func or add_portal_log
+        os.makedirs(os.path.dirname(self.session_file), exist_ok=True)
+        os.makedirs(self.upload_dir, exist_ok=True)
+        os.makedirs(self.temp_error_dir, exist_ok=True)
         self.is_busy: bool = False
         self.current_flow: str = ""
         self.current_client_token: str = ""
@@ -166,8 +322,13 @@ class PortalAutomationService:
         if not self.is_busy and not self._current_browser:
             return False
         self.stop_requested = True
-        captcha_mgr.reset()
-        add_portal_log("🛑 ĐÃ NHẬN LỆNH DỪNG TIẾN TRÌNH! Đang hủy các tác vụ và đóng trình duyệt...")
+        self.captcha_mgr.reset()
+        self.default_log_func("🛑 ĐÃ NHẬN LỆNH DỪNG TIẾN TRÌNH! Đang hủy các tác vụ và đóng trình duyệt...")
+        try:
+            if self._current_context:
+                self._current_context.close()
+        except Exception:
+            pass
         try:
             if self._current_browser:
                 self._current_browser.close()
@@ -189,7 +350,7 @@ class PortalAutomationService:
                 log_func(msg)
             safe_print(f"[*] [Login] {msg}")
 
-        log("Đang truy cập Cổng BHYT: https://gdbhyt.baohiemxahoi.gov.vn/ ...")
+        log(f"Đang truy cập Cổng BHYT: {self.base_url} ...")
         page.goto(self.base_url, timeout=90000, wait_until="load")
         time.sleep(1.0)
 
@@ -250,11 +411,11 @@ class PortalAutomationService:
         login_success = False
         start_wait = time.time()
         last_log_t = start_wait
-        captcha_mgr.reset()
+        self.captcha_mgr.reset()
 
         # 3.1: Thử tự động giải Captcha bằng ddddocr
         b64 = grab_captcha_b64()
-        ocr = captcha_mgr.get_ocr()
+        ocr = self.captcha_mgr.get_ocr()
         ocr_result = ""
         if ocr and b64:
             try:
@@ -294,9 +455,9 @@ class PortalAutomationService:
                 except Exception:
                     pass
 
-            captcha_mgr.current_captcha_b64 = b64
-            captcha_mgr.current_captcha_ocr = ocr_text
-            captcha_mgr.is_waiting = True
+            self.captcha_mgr.current_captcha_b64 = b64
+            self.captcha_mgr.current_captcha_ocr = ocr_text
+            self.captcha_mgr.is_waiting = True
 
             token_tag = f":{self.current_client_token}" if self.current_client_token else ""
             # Gửi lệnh mở Modal Captcha trên màn hình máy trạm
@@ -306,12 +467,12 @@ class PortalAutomationService:
             while time.time() - start_wait < 180:
                 if self.stop_requested:
                     log("🛑 Đã dừng chờ Captcha theo yêu cầu người dùng.")
-                    captcha_mgr.reset()
+                    self.captcha_mgr.reset()
                     break
 
                 # Kiểm tra yêu cầu đổi mã Captcha từ máy trạm
-                if captcha_mgr.refresh_event.is_set():
-                    captcha_mgr.refresh_event.clear()
+                if self.captcha_mgr.refresh_event.is_set():
+                    self.captcha_mgr.refresh_event.clear()
                     log("🔄 Đang đổi mã Captcha mới trên Cổng BHYT...")
                     try:
                         page.locator("#Captcha_IMG1, a:has-text('Đổi mã'), .dxeCaptcha_EIS").first.click(force=True)
@@ -320,14 +481,14 @@ class PortalAutomationService:
                         pass
                     b64 = grab_captcha_b64()
                     ocr_text = ocr.classification(base64.b64decode(b64)).strip() if ocr and b64 else ""
-                    captcha_mgr.current_captcha_b64 = b64
-                    captcha_mgr.current_captcha_ocr = ocr_text
+                    self.captcha_mgr.current_captcha_b64 = b64
+                    self.captcha_mgr.current_captcha_ocr = ocr_text
                     log(f"[CAPTCHA_REQUIRED{token_tag}] data:image/png;base64,{b64}###{ocr_text}")
 
                 # Kiểm tra nhận mã Captcha từ máy trạm gửi lên
-                if captcha_mgr.waiting_event.is_set():
-                    captcha_mgr.waiting_event.clear()
-                    user_val = captcha_mgr.user_captcha_value
+                if self.captcha_mgr.waiting_event.is_set():
+                    self.captcha_mgr.waiting_event.clear()
+                    user_val = self.captcha_mgr.user_captcha_value
                     log(f"📥 Đã nhận mã Captcha từ máy trạm: '{user_val}'. Đang điền và đăng nhập...")
                     try:
                         cap_inp = page.locator("#Captcha_TB_I, input[name*='Captcha'], input[placeholder*='mã hiển thị']").first
@@ -349,15 +510,15 @@ class PortalAutomationService:
                             log("🎉 ĐĂNG NHẬP THÀNH CÔNG! ✅")
                             log(f"[CAPTCHA_SUCCESS{token_tag}]")
                             login_success = True
-                            captcha_mgr.reset()
+                            self.captcha_mgr.reset()
                             break
                         else:
                             log("⚠️ Mã Captcha không chính xác. Đang chụp lại ảnh mới gửi về máy trạm...")
                             time.sleep(1.0)
                             b64 = grab_captcha_b64()
                             ocr_text = ocr.classification(base64.b64decode(b64)).strip() if ocr and b64 else ""
-                            captcha_mgr.current_captcha_b64 = b64
-                            captcha_mgr.current_captcha_ocr = ocr_text
+                            self.captcha_mgr.current_captcha_b64 = b64
+                            self.captcha_mgr.current_captcha_ocr = ocr_text
                             log(f"[CAPTCHA_REQUIRED{token_tag}] data:image/png;base64,{b64}###{ocr_text}")
                     except Exception as le:
                         log(f"Lỗi đăng nhập: {le}")
@@ -371,7 +532,7 @@ class PortalAutomationService:
                         log("🎉 ĐĂNG NHẬP THÀNH CÔNG! ✅")
                         log(f"[CAPTCHA_SUCCESS{token_tag}]")
                         login_success = True
-                        captcha_mgr.reset()
+                        self.captcha_mgr.reset()
                         break
                 except Exception:
                     pass
@@ -385,7 +546,7 @@ class PortalAutomationService:
 
                 time.sleep(0.5)
 
-        captcha_mgr.reset()
+        self.captcha_mgr.reset()
         if self.stop_requested:
             raise Exception("Tiến trình đã bị dừng theo yêu cầu người dùng.")
 
@@ -394,7 +555,7 @@ class PortalAutomationService:
 
         log("ĐĂNG NHẬP THÀNH CÔNG! ✅ Hệ thống đang lưu phiên làm việc...")
         try:
-            page.context.storage_state(path=SESSION_FILE)
+            page.context.storage_state(path=self.session_file)
             log("💾 Đã lưu phiên làm việc (Session) thành công!")
         except Exception as se:
             log(f"Lưu storage state: {se}")
@@ -579,7 +740,7 @@ class PortalAutomationService:
             if log_func: log_func(msg)
             safe_print(f"[*] [DownloadDirect] {msg}")
 
-        download_url = f"https://gdbhyt.baohiemxahoi.gov.vn/DanhSachKetQuaGuiHoSoQD130/ExportExcelKPG_New?maGd={ma_gd}"
+        download_url = f"{self.base_url.rstrip('/')}/DanhSachKetQuaGuiHoSoQD130/ExportExcelKPG_New?maGd={ma_gd}"
         file_name = f"STT_{str(stt).zfill(4)}_{ma_gd}.xlsx"
         file_path = os.path.join(save_dir, file_name)
 
@@ -631,10 +792,14 @@ class PortalAutomationService:
         if not os.path.exists(download_dir):
             raise Exception(f"Thư mục {download_dir} không tồn tại.")
 
+        out_abs = os.path.abspath(output_file_path)
         files = [
             os.path.join(download_dir, f)
             for f in os.listdir(download_dir)
-            if f.endswith('.xlsx') and not f.startswith('~$') and not f.startswith('KetQua_TongHop')
+            if f.endswith('.xlsx')
+            and not f.startswith('~$')
+            and not f.startswith('KetQua_TongHop')
+            and os.path.abspath(os.path.join(download_dir, f)) != out_abs
         ]
 
         if not files:
@@ -656,8 +821,7 @@ class PortalAutomationService:
 
         for i, file_p in enumerate(files):
             try:
-                from services.excel_service import read_excel_preserving_ma_lk
-                df = read_excel_preserving_ma_lk(file_p)
+                df = read_excel_preserving_ma_lk_safe(file_p)
                 if not df.empty:
                     total_data_rows += len(df)
                     all_dfs.append(df)
@@ -679,13 +843,10 @@ class PortalAutomationService:
 
         combined_df = pd.concat(all_dfs, ignore_index=True)
 
-        from services.his_service import chuan_hoa_ma_lk
-        from services.excel_service import MA_LK_CANDIDATE_HEADERS, _write_df_preserving_text_excel
-
         # Chuẩn hóa _CC -> /CC trên cột MA_LK ngay khi gộp để đồng bộ với SQL Server HIS
         for col in combined_df.columns:
-            if str(col).strip().lower() in MA_LK_CANDIDATE_HEADERS:
-                combined_df[col] = combined_df[col].map(chuan_hoa_ma_lk)
+            if str(col).strip().lower() in MA_LK_HEADERS:
+                combined_df[col] = combined_df[col].map(normalize_ma_lk_cc)
 
         # Khử trùng lặp theo nội dung lỗi (loại trừ cột STT, TT, MA_GD để tránh lặp khi gửi nhiều lần)
         ignore_dedup = {"STT", "TT", "MA_GD", "MÃ GD", "MAGD"}
@@ -698,7 +859,7 @@ class PortalAutomationService:
         duplicates_removed = total_data_rows - unique_data_rows
 
         log(f"💾 Đang ghi file Excel tổng hợp ra: {output_file_path}...")
-        _write_df_preserving_text_excel(unique_df, output_file_path)
+        write_df_preserving_text_excel_safe(unique_df, output_file_path)
 
         log("🎉 GỘP HOÀN TẤT:")
         log(f"   - Tổng số file xử lý: {len(files)} file")
@@ -748,8 +909,8 @@ class PortalAutomationService:
 
         log(f"🚀 Khởi động Luồng C Mới (Direct URL Download) - Phạm vi STT: {from_stt} đến {to_stt}...")
 
-        # Xóa các file tạm cũ trong temp_errors để chuẩn bị phiên mới
-        for old_f in glob.glob(os.path.join(TEMP_ERROR_DIR, "*.*")):
+        # Xóa các file tạm cũ trong thư mục tạm để chuẩn bị phiên mới
+        for old_f in glob.glob(os.path.join(self.temp_error_dir, "*.*")):
             try:
                 os.remove(old_f)
             except Exception:
@@ -760,7 +921,7 @@ class PortalAutomationService:
             browser = launch_native_browser(p, headless=False)
             self._current_browser = browser
 
-            storage_path = SESSION_FILE if os.path.exists(SESSION_FILE) else None
+            storage_path = self.session_file if os.path.exists(self.session_file) else None
             context = browser.new_context(
                 storage_state=storage_path,
                 viewport=None,
@@ -918,7 +1079,7 @@ class PortalAutomationService:
                             page=page,
                             ma_gd=rec['maGD'],
                             stt=rec['stt'],
-                            save_dir=TEMP_ERROR_DIR,
+                            save_dir=self.temp_error_dir,
                             log_func=log
                         )
                         if fp:
@@ -957,11 +1118,11 @@ class PortalAutomationService:
 
                 # 8. GỘP FILE EXCEL VÀ LỌC DÒNG TRÙNG
                 log("📊 Đang tiến hành gộp dữ liệu các file Excel và loại bỏ các dòng trùng lặp...")
-                final_output_file = os.path.join(UPLOAD_DIR, "HoSoLoiChiTiet.xlsx")
-                summary = self.merge_excel_files(TEMP_ERROR_DIR, final_output_file, log_func=log)
+                final_output_file = os.path.join(self.upload_dir, "HoSoLoiChiTiet.xlsx")
+                summary = self.merge_excel_files(self.temp_error_dir, final_output_file, log_func=log)
 
                 # Lưu context session
-                context.storage_state(path=SESSION_FILE)
+                context.storage_state(path=self.session_file)
 
                 log("🌟 QUY TRÌNH LUỒNG C MỚI ĐÃ HOÀN TẤT TRỌN VẸN!")
                 return {
@@ -1033,7 +1194,7 @@ class PortalAutomationService:
             browser = launch_native_browser(p, headless=False)
             self._current_browser = browser
 
-            storage_path = SESSION_FILE if os.path.exists(SESSION_FILE) else None
+            storage_path = self.session_file if os.path.exists(self.session_file) else None
             context = browser.new_context(
                 storage_state=storage_path,
                 viewport=None,
@@ -1207,7 +1368,6 @@ class PortalAutomationService:
                         return -1
 
                     log(f"⚡ Đang bấm nút 'Xuất excel' để tải file ('{status_text}')...")
-                    import threading
                     stop_hb = threading.Event()
 
                     def heartbeat_worker():
@@ -1259,12 +1419,12 @@ class PortalAutomationService:
                     log(f"✅ Tải thành công file '{status_text}': {c_rows} bản ghi.")
                     return c_rows
 
-                final_dest_path = os.path.join(UPLOAD_DIR, "listbh.xlsx")
+                final_dest_path = os.path.join(self.upload_dir, "listbh.xlsx")
 
                 # Dọn dẹp các tệp listbh_YYYY_MM.xlsx tách tháng cũ nếu còn tồn tại
                 try:
                     from services.excel_service import cleanup_legacy_monthly_listbh
-                    cleanup_legacy_monthly_listbh(UPLOAD_DIR)
+                    cleanup_legacy_monthly_listbh(self.upload_dir)
                 except Exception:
                     pass
 
@@ -1279,8 +1439,8 @@ class PortalAutomationService:
                     detail_msg = f"Tải thành công {total_rows} bản ghi 'Đã đề nghị thanh toán' Tháng {target_month}."
                 else:
                     # Chế độ mới: Tải 'Đã đề nghị thanh toán' + 'Chưa đề nghị thanh toán' rồi gộp
-                    temp_da_path = os.path.join(UPLOAD_DIR, "temp_listbh_da_de_nghi.xlsx")
-                    temp_chua_path = os.path.join(UPLOAD_DIR, "temp_listbh_chua_de_nghi.xlsx")
+                    temp_da_path = os.path.join(self.upload_dir, "temp_listbh_da_de_nghi.xlsx")
+                    temp_chua_path = os.path.join(self.upload_dir, "temp_listbh_chua_de_nghi.xlsx")
 
                     log("🔄 [Đợt 1/2] Đang tải danh sách 'Đã đề nghị thanh toán'...")
                     rows_da = select_status_and_download("Đã đề nghị thanh toán", temp_da_path)
@@ -1296,24 +1456,21 @@ class PortalAutomationService:
 
                     log(f"📂 Đang gộp 2 danh sách Excel (Đã đề nghị: {rows_da} dòng, Chưa đề nghị: {rows_chua} dòng)...")
                     try:
-                        from services.excel_service import read_excel_preserving_ma_lk, _find_listbh_columns, _write_df_preserving_text_excel
-                        df_da = read_excel_preserving_ma_lk(temp_da_path)
+                        df_da = read_excel_preserving_ma_lk_safe(temp_da_path)
                     except Exception:
                         df_da = pd.DataFrame()
                     try:
-                        from services.excel_service import read_excel_preserving_ma_lk
-                        df_chua = read_excel_preserving_ma_lk(temp_chua_path)
+                        df_chua = read_excel_preserving_ma_lk_safe(temp_chua_path)
                     except Exception:
                         df_chua = pd.DataFrame()
 
                     df_merged = pd.concat([df_da, df_chua], ignore_index=True).dropna(how="all")
-                    key_col_m, _ = _find_listbh_columns(df_merged)
+                    key_col_m = find_listbh_key_col_safe(df_merged)
                     if key_col_m:
-                        from services.his_service import chuan_hoa_ma_lk
-                        df_merged["_dedup_lk"] = df_merged[key_col_m].apply(lambda x: chuan_hoa_ma_lk(x).upper())
+                        df_merged["_dedup_lk"] = df_merged[key_col_m].apply(lambda x: normalize_ma_lk_cc(x).upper())
                         df_merged = df_merged[df_merged["_dedup_lk"].str.len() > 0]
                         df_merged = df_merged.drop_duplicates(subset=["_dedup_lk"], keep="first").drop(columns=["_dedup_lk"])
-                    _write_df_preserving_text_excel(df_merged, final_dest_path)
+                    write_df_preserving_text_excel_safe(df_merged, final_dest_path)
                     total_rows = len(df_merged)
 
                     detail_msg = f"Tải và gộp thành công {total_rows} bản ghi Tháng {target_month} (Đã đề nghị: {rows_da}, Chưa đề nghị: {rows_chua})."
@@ -1326,7 +1483,7 @@ class PortalAutomationService:
                     except Exception:
                         pass
 
-                context.storage_state(path=SESSION_FILE)
+                context.storage_state(path=self.session_file)
 
                 log(f"✅ Hoàn tất Luồng B (giữ nguyên cấu trúc file gốc): {final_dest_path} ({total_rows} bản ghi)")
                 return {

@@ -3,7 +3,8 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 
-DB_FILE = "app_state.db"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_FILE = os.path.join(BASE_DIR, "app_state.db")
 DATABASE_URL = f"sqlite:///{DB_FILE}"
 
 engine = create_engine(

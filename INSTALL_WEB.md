@@ -42,7 +42,7 @@ pip install -r requirements.txt
 # Cài đặt trình duyệt Chromium cho tính năng Tự động hóa Cổng BHYT (Playwright RPA)
 playwright install chromium
 ```
-*Ghi chú: File `requirements.txt` đã được cấu hình tự động tích hợp đầy đủ mọi thư viện phục vụ cả bản Desktop PySide6, bản LAN WebApp (FastAPI, Uvicorn, SQLAlchemy, Jinja2) và module Tự động hóa Cổng BHYT Playwright.*
+*Ghi chú: File `requirements.txt` đã được tinh gọn chỉ giữ 12 thư viện thiết yếu phục vụ LAN WebApp (FastAPI, Uvicorn, SQLAlchemy, Jinja2, pandas, openpyxl, pyodbc, httpx, requests) và module Tự động hóa Cổng BHYT (Playwright, ddddocr); đã loại bỏ các thư viện bản Desktop cũ như PySide6/PyInstaller.*
 
 
 ### Bước 4: Khởi chạy Máy chủ LAN WebApp

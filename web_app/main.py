@@ -8,6 +8,7 @@ from fastapi import FastAPI, Depends, Request, Response, Form, UploadFile, File,
 from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 import pandas as pd
 
@@ -16,8 +17,12 @@ from models import User, AppConfig, Record, RecordLog, ErrorHistoryArchive
 from auth import (
     hash_password, verify_password, get_current_user, require_admin, SESSION_COOKIE_NAME
 )
-from services import his_service, excel_service, compare_service, report_service
+from services import his_service, excel_service, compare_service, report_service, ma_may_lookup_service
 from services.portal_automation import portal_service, portal_logs, add_portal_log, captcha_mgr, get_portal_logs_since
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+UPLOAD_DIR = os.path.join(BASE_DIR, "uploaded_files")
+os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 # ==========================================
 # XOR CRYPTOGRAPHY FOR HIS DB PASSWORD
@@ -61,6 +66,80 @@ def resolve_loai_ca(record: Record) -> str:
         else:
             return "Nội trú"
     return str(loai_ca_val).strip()
+
+
+def _build_his_cfg_dict(db: Session) -> Optional[dict]:
+    cfg = db.query(AppConfig).first()
+    if not cfg:
+        return None
+    return {
+        "driver": cfg.driver,
+        "server": cfg.server,
+        "database": cfg.database,
+        "auth": cfg.auth,
+        "user": cfg.user,
+        "password": decrypt_password(cfg.password) if cfg.password else "",
+        "sp_op": cfg.sp_op,
+        "sp_ip": cfg.sp_ip,
+    }
+
+
+def _enrich_ma_may_safe(
+    db: Session,
+    records: Optional[list] = None,
+    force_refresh: bool = False,
+    log_callback=None,
+) -> dict:
+    try:
+        cfg_dict = _build_his_cfg_dict(db)
+        return ma_may_lookup_service.enrich_ma_may_records(
+            db,
+            cfg_dict,
+            records=records,
+            force_refresh=force_refresh,
+            log_callback=log_callback,
+        )
+    except Exception as ex:
+        msg = f"Lưu ý tra cứu Mã máy tự động: {ex}"
+        if log_callback:
+            try:
+                log_callback(msg)
+            except Exception:
+                pass
+        else:
+            his_service.safe_print(f"[*] {msg}")
+        return {"target_count": 0, "enriched_count": 0, "lookup_rows": 0}
+
+
+def _record_detail_fields(r: Record) -> dict:
+    return {
+        "ma_dich_vu": getattr(r, "ma_dich_vu", "") or "",
+        "ten_dich_vu": getattr(r, "ten_dich_vu", "") or "",
+        "ngay_yl": getattr(r, "ngay_yl", "") or "",
+        "ngay_th_yl": getattr(r, "ngay_th_yl", "") or "",
+        "ngay_kq": getattr(r, "ngay_kq", "") or "",
+        "nguoi_thuc_hien": getattr(r, "nguoi_thuc_hien", "") or "",
+        "khoa_thuc_hien": getattr(r, "khoa_thuc_hien", "") or "",
+        "ma_may": getattr(r, "ma_may", "") or "",
+    }
+
+
+def _match_error_definition(r: Record, defs_by_code: dict):
+    import re
+    r_clean = re.sub(r'[^A-Z0-9]', '', str(r.maloi or "").upper())
+    matched_defs = defs_by_code.get(r_clean)
+    if not matched_defs:
+        return None
+    mota_up = str(r.motaloi or "").upper()
+    for d in matched_defs:
+        kw_up = str(d.keyword or "").strip().upper()
+        if not kw_up:
+            return d
+        if kw_up in mota_up:
+            return d
+        if kw_up == "MA_MAY" and "MÃ MÁY" in mota_up:
+            return d
+    return None
 
 def normalize_date_to_iso(d_str: str) -> str:
     if not d_str:
@@ -263,6 +342,9 @@ def run_sync_in_background(from_date: str, to_date: str, include_errors: bool = 
         
         ngay_doi_soat = datetime.date.today()
         stats = compare_service.process_comparison(db, df_sql, df_listbh, df_hsloi, ngay_doi_soat, include_errors=include_errors)
+        if include_errors:
+            SYNC_PROGRESS["status"] = "Đang tra cứu thông tin Mã máy (XML3_CV130)..."
+            _enrich_ma_may_safe(db, force_refresh=False, log_callback=sync_log)
         save_last_kpis(db, stats, df_listbh_kpi, ngay_doi_soat)
         
         if SYNC_PROGRESS.get("should_stop"):
@@ -287,7 +369,73 @@ def run_sync_in_background(from_date: str, to_date: str, include_errors: bool = 
 # 1. Khởi tạo cơ sở dữ liệu SQLite
 Base.metadata.create_all(bind=engine)
 
-# Tự động dọn dẹp các bản ghi trùng lặp trong DB khi khởi chạy WebApp
+# Tự động đồng bộ các cột mới và index trong CSDL SQLite nếu chưa tồn tại
+from sqlalchemy import text
+try:
+    with engine.begin() as conn:
+        res_cfg = conn.execute(text("PRAGMA table_info(app_config)")).fetchall()
+        cols_cfg = [r[1] for r in res_cfg]
+        if "auto_sync_enabled" not in cols_cfg:
+            conn.execute(text("ALTER TABLE app_config ADD COLUMN auto_sync_enabled BOOLEAN DEFAULT 0"))
+        if "auto_sync_time" not in cols_cfg:
+            conn.execute(text("ALTER TABLE app_config ADD COLUMN auto_sync_time VARCHAR DEFAULT '00:30'"))
+        if "last_sync_date" not in cols_cfg:
+            conn.execute(text("ALTER TABLE app_config ADD COLUMN last_sync_date DATE"))
+        if "last_tong_sql" not in cols_cfg:
+            conn.execute(text("ALTER TABLE app_config ADD COLUMN last_tong_sql INTEGER DEFAULT 0"))
+        if "last_tong_bh" not in cols_cfg:
+            conn.execute(text("ALTER TABLE app_config ADD COLUMN last_tong_bh INTEGER DEFAULT 0"))
+        if "last_da_gui" not in cols_cfg:
+            conn.execute(text("ALTER TABLE app_config ADD COLUMN last_da_gui INTEGER DEFAULT 0"))
+        if "last_loi" not in cols_cfg:
+            conn.execute(text("ALTER TABLE app_config ADD COLUMN last_loi INTEGER DEFAULT 0"))
+        if "last_fail" not in cols_cfg:
+            conn.execute(text("ALTER TABLE app_config ADD COLUMN last_fail INTEGER DEFAULT 0"))
+        if "last_resolved" not in cols_cfg:
+            conn.execute(text("ALTER TABLE app_config ADD COLUMN last_resolved INTEGER DEFAULT 0"))
+        if "portal_url" not in cols_cfg:
+            conn.execute(text("ALTER TABLE app_config ADD COLUMN portal_url VARCHAR DEFAULT 'https://gdbhyt.baohiemxahoi.gov.vn/'"))
+        if "portal_ma_cskcb" not in cols_cfg:
+            conn.execute(text("ALTER TABLE app_config ADD COLUMN portal_ma_cskcb VARCHAR DEFAULT '66232'"))
+        if "portal_username" not in cols_cfg:
+            conn.execute(text("ALTER TABLE app_config ADD COLUMN portal_username VARCHAR DEFAULT '066091019320'"))
+        if "portal_password" not in cols_cfg:
+            conn.execute(text("ALTER TABLE app_config ADD COLUMN portal_password VARCHAR DEFAULT 'Nguyenhong123@'"))
+
+        res_rec = conn.execute(text("PRAGMA table_info(records)")).fetchall()
+        cols_rec = [r[1] for r in res_rec]
+        if "his_unlock_status" not in cols_rec:
+            conn.execute(text("ALTER TABLE records ADD COLUMN his_unlock_status VARCHAR DEFAULT 'NORMAL'"))
+        if "tong_tien" not in cols_rec:
+            conn.execute(text("ALTER TABLE records ADD COLUMN tong_tien FLOAT DEFAULT 0.0"))
+        if "tien_bhyt" not in cols_rec:
+            conn.execute(text("ALTER TABLE records ADD COLUMN tien_bhyt FLOAT DEFAULT 0.0"))
+        for col_name in ("ma_dich_vu", "ten_dich_vu", "ngay_yl", "ngay_th_yl", "ngay_kq", "nguoi_thuc_hien", "khoa_thuc_hien", "ma_may"):
+            if col_name not in cols_rec:
+                conn.execute(text(f"ALTER TABLE records ADD COLUMN {col_name} VARCHAR DEFAULT ''"))
+
+        res_arch = conn.execute(text("PRAGMA table_info(error_history_archive)")).fetchall()
+        cols_arch = [r[1] for r in res_arch]
+        if "tong_tien" not in cols_arch:
+            conn.execute(text("ALTER TABLE error_history_archive ADD COLUMN tong_tien FLOAT DEFAULT 0.0"))
+        if "tien_bhyt" not in cols_arch:
+            conn.execute(text("ALTER TABLE error_history_archive ADD COLUMN tien_bhyt FLOAT DEFAULT 0.0"))
+        for col_name in ("ma_dich_vu", "ten_dich_vu", "ngay_yl", "ngay_th_yl", "ngay_kq", "nguoi_thuc_hien", "khoa_thuc_hien", "ma_may"):
+            if col_name not in cols_arch:
+                conn.execute(text(f"ALTER TABLE error_history_archive ADD COLUMN {col_name} VARCHAR DEFAULT ''"))
+
+        # Tự động tạo các Composite Index và Index đơn hiệu năng cao cho bảng records
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_records_type_status_ngay ON records (type_group, status, ngay_ra_vien)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_records_dept_type_status ON records (ten_khoa, type_group, status)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_records_khoa_thuc_hien ON records (khoa_thuc_hien)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_archive_khoa_thuc_hien ON error_history_archive (khoa_thuc_hien)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_records_status ON records (status)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_records_type_group ON records (type_group)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_records_ngay_ra_vien ON records (ngay_ra_vien)"))
+except Exception as e:
+    print(f"[*] [Migration warning] {str(e)}")
+
+# Tự động dọn dẹp các bản ghi trùng lặp trong DB sau khi migration cột hoàn tất
 try:
     from services.compare_service import deduplicate_database_records
     from database import SessionLocal
@@ -298,45 +446,6 @@ try:
         db_clean.close()
 except Exception as startup_dedup_err:
     print(f"[STARTUP] Loi khi tu dong don dep trung lap du lieu cu: {startup_dedup_err}")
-
-# Tự động đồng bộ các cột mới trong app_config nếu đã tồn tại CSDL cũ
-from sqlalchemy import text
-try:
-    with engine.begin() as conn:
-        res = conn.execute(text("PRAGMA table_info(app_config)")).fetchall()
-        columns = [r[1] for r in res]
-        if "auto_sync_enabled" not in columns:
-            conn.execute(text("ALTER TABLE app_config ADD COLUMN auto_sync_enabled BOOLEAN DEFAULT 0"))
-        if "auto_sync_time" not in columns:
-            conn.execute(text("ALTER TABLE app_config ADD COLUMN auto_sync_time VARCHAR DEFAULT '00:30'"))
-        if "last_sync_date" not in columns:
-            conn.execute(text("ALTER TABLE app_config ADD COLUMN last_sync_date DATE"))
-        if "last_tong_sql" not in columns:
-            conn.execute(text("ALTER TABLE app_config ADD COLUMN last_tong_sql INTEGER DEFAULT 0"))
-        if "last_tong_bh" not in columns:
-            conn.execute(text("ALTER TABLE app_config ADD COLUMN last_tong_bh INTEGER DEFAULT 0"))
-        if "last_da_gui" not in columns:
-            conn.execute(text("ALTER TABLE app_config ADD COLUMN last_da_gui INTEGER DEFAULT 0"))
-        if "last_loi" not in columns:
-            conn.execute(text("ALTER TABLE app_config ADD COLUMN last_loi INTEGER DEFAULT 0"))
-        if "last_fail" not in columns:
-            conn.execute(text("ALTER TABLE app_config ADD COLUMN last_fail INTEGER DEFAULT 0"))
-        if "last_resolved" not in columns:
-            conn.execute(text("ALTER TABLE app_config ADD COLUMN last_resolved INTEGER DEFAULT 0"))
-            
-        res_rec = conn.execute(text("PRAGMA table_info(records)")).fetchall()
-        columns_rec = [r[1] for r in res_rec]
-        if "his_unlock_status" not in columns_rec:
-            conn.execute(text("ALTER TABLE records ADD COLUMN his_unlock_status VARCHAR DEFAULT 'NORMAL'"))
-
-        # Tự động tạo các Composite Index và Index đơn hiệu năng cao cho bảng records
-        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_records_type_status_ngay ON records (type_group, status, ngay_ra_vien)"))
-        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_records_dept_type_status ON records (ten_khoa, type_group, status)"))
-        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_records_status ON records (status)"))
-        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_records_type_group ON records (type_group)"))
-        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_records_ngay_ra_vien ON records (ngay_ra_vien)"))
-except Exception as e:
-    print(f"[*] Thong tin di tru tu dong: {e}")
 
 app = FastAPI(
     title="CheckBHYT LAN WebApp",
@@ -365,39 +474,6 @@ def save_last_kpis(db: Session, stats: dict, df_listbh: pd.DataFrame, ngay_doi_s
     cfg.last_fail = int(stats.get("fail", 0))
     cfg.last_resolved = db.query(Record).filter(Record.status == "RESOLVED").count()
     db.commit()
-
-# 1.5. Auto-migrate SQLite schema if new columns are missing
-try:
-    from sqlalchemy import text
-    with engine.connect() as conn:
-        res = conn.execute(text("PRAGMA table_info(records);")).fetchall()
-        cols = [r[1] for r in res]
-        if "tong_tien" not in cols:
-            conn.execute(text("ALTER TABLE records ADD COLUMN tong_tien FLOAT DEFAULT 0.0;"))
-        if "tien_bhyt" not in cols:
-            conn.execute(text("ALTER TABLE records ADD COLUMN tien_bhyt FLOAT DEFAULT 0.0;"))
-            
-        res_arch = conn.execute(text("PRAGMA table_info(error_history_archive);")).fetchall()
-        cols_arch = [r[1] for r in res_arch]
-        if "tong_tien" not in cols_arch:
-            conn.execute(text("ALTER TABLE error_history_archive ADD COLUMN tong_tien FLOAT DEFAULT 0.0;"))
-        if "tien_bhyt" not in cols_arch:
-            conn.execute(text("ALTER TABLE error_history_archive ADD COLUMN tien_bhyt FLOAT DEFAULT 0.0;"))
-
-        res_cfg = conn.execute(text("PRAGMA table_info(app_config);")).fetchall()
-        cols_cfg = [r[1] for r in res_cfg]
-        if "portal_url" not in cols_cfg:
-            conn.execute(text("ALTER TABLE app_config ADD COLUMN portal_url VARCHAR DEFAULT 'https://gdbhyt.baohiemxahoi.gov.vn/';"))
-        if "portal_ma_cskcb" not in cols_cfg:
-            conn.execute(text("ALTER TABLE app_config ADD COLUMN portal_ma_cskcb VARCHAR DEFAULT '66232';"))
-        if "portal_username" not in cols_cfg:
-            conn.execute(text("ALTER TABLE app_config ADD COLUMN portal_username VARCHAR DEFAULT '066091019320';"))
-        if "portal_password" not in cols_cfg:
-            conn.execute(text("ALTER TABLE app_config ADD COLUMN portal_password VARCHAR DEFAULT 'Nguyenhong123@';"))
-
-        conn.commit()
-except Exception as e:
-    print(f"[*] [Migration warning] {str(e)}")
 
 # 2. Tạo tài khoản admin mặc định & config mặc định khi khởi chạy
 db = next(get_db())
@@ -529,6 +605,27 @@ try:
             keyword="SO_NGAY_NGHI", 
             root_cause="Khai báo số ngày nghỉ không khớp công thức (DEN_NGAY - TU_NGAY + 1) hoặc cấp quá 30 ngày/lần", 
             resolution="Cân chỉnh lại ngày bắt đầu (TU_NGAY) trùng ngày đến khám, ngày kết thúc và tổng số ngày cho khớp logic toán học", 
+            requires_his_reset=True
+        ),
+        ErrorDefinition(
+            error_code="XML 3 (Dịch vụ kỹ thuật)",
+            keyword="MA_MAY",
+            root_cause="Dịch vụ kỹ thuật thuộc danh mục bắt buộc có Mã máy đi kèm nhưng bị thiếu hoặc sai định dạng MA_MAY trên XML3",
+            resolution="Kiểm tra Khoa thực hiện / Người thực hiện để gán đúng mã máy thiết bị trên HIS, sau đó xuất và gửi lại XML",
+            requires_his_reset=True
+        ),
+        ErrorDefinition(
+            error_code="XML 1 (Tổng hợp KBCB)",
+            keyword="MA_DOITUONG_KCB",
+            root_cause="Sai hoặc để trống mã đối tượng KCB theo Thông tư 01/2025/TT-BYT (mã 1.16 không thuộc PL2/TT01, mã 1.3 thiếu phiếu chuyển tuyến, hoặc trống mã)",
+            resolution="Kiểm tra lại thông tin tiếp nhận, mã bệnh ICD (PL2/TT01), giấy chuyển tuyến hoặc giấy hẹn khám lại trên HIS rồi gửi lại XML",
+            requires_his_reset=True
+        ),
+        ErrorDefinition(
+            error_code="XML 1 (Tổng hợp KBCB)",
+            keyword="MA_THE_BHYT",
+            root_cause="Mã thẻ BHYT sai định dạng hoặc không khớp cấu trúc quy định",
+            resolution="Kiểm tra và chuẩn hóa lại mã thẻ BHYT của bệnh nhân trên HIS",
             requires_his_reset=True
         )
     ]
@@ -1054,10 +1151,6 @@ def test_his_connection(
 # API: EXCEL FILE UPLOADS (IT ONLY)
 # ==========================================
 
-# Thư mục tạm lưu trữ tệp Excel tải lên
-UPLOAD_DIR = "uploaded_files"
-os.makedirs(UPLOAD_DIR, exist_ok=True)
-
 @app.post("/api/upload/listbh")
 async def upload_listbh(
     file: UploadFile = File(...),
@@ -1157,6 +1250,7 @@ async def upload_loi(
                                 )
                                 local_db.add(log)
                         local_db.commit()
+                        _enrich_ma_may_safe(local_db, force_refresh=False)
                 finally:
                     local_db.close()
 
@@ -1490,9 +1584,6 @@ async def legacy_flow_c(data: dict, user: User = Depends(require_admin), db: Ses
 
 
 
-import zipfile
-
-
 @app.get("/api/client/config")
 def get_client_config(db: Session = Depends(get_db)):
     """Trả về cấu hình Cổng BHYT để Client RPA Runner đồng bộ."""
@@ -1503,34 +1594,6 @@ def get_client_config(db: Session = Depends(get_db)):
         "portal_username": cfg.portal_username if cfg and cfg.portal_username else "066091019320",
         "portal_password": cfg.portal_password if cfg and cfg.portal_password else "Nguyenhong123@"
     }
-
-
-@app.get("/api/client/download-runner")
-def download_client_runner():
-    """Đóng gói và tải về bộ công cụ Client RPA Runner cho máy trạm."""
-    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    runner_src_dir = os.path.join(root_dir, "client_runner")
-    os.makedirs(os.path.join(root_dir, "uploaded_files"), exist_ok=True)
-    zip_output_path = os.path.join(root_dir, "uploaded_files", "CheckBHYT_Client_RPA.zip")
-
-    if not os.path.exists(runner_src_dir):
-        raise HTTPException(status_code=404, detail="Không tìm thấy thư mục client_runner trên máy chủ.")
-
-    # Tạo file zip chứa toàn bộ thư mục client_runner
-    with zipfile.ZipFile(zip_output_path, "w", zipfile.ZIP_DEFLATED) as zipf:
-        for r_root, r_dirs, r_files in os.walk(runner_src_dir):
-            for file in r_files:
-                if file.endswith(".pyc") or "__pycache__" in r_root:
-                    continue
-                file_path = os.path.join(r_root, file)
-                arcname = os.path.relpath(file_path, runner_src_dir)
-                zipf.write(file_path, arcname)
-
-    return FileResponse(
-        path=zip_output_path,
-        filename="CheckBHYT_Client_RPA.zip",
-        media_type="application/zip"
-    )
 
 
 # ==========================================
@@ -1638,6 +1701,8 @@ def compare_records(
         # 4. Thực hiện đối soát thông minh
         ngay_doi_soat = datetime.date.today()
         stats = compare_service.process_comparison(db, df_sql, df_listbh, df_hsloi, ngay_doi_soat, include_errors=include_errors)
+        if include_errors:
+            _enrich_ma_may_safe(db, force_refresh=False)
         save_last_kpis(db, stats, df_listbh_kpi, ngay_doi_soat)
         
         return stats
@@ -1697,9 +1762,11 @@ def get_unique_departments(
     user: User = Depends(require_admin),
     db: Session = Depends(get_db)
 ):
-    """Lấy danh sách các tên khoa phòng duy nhất có trong dữ liệu đối soát phục vụ Autocomplete"""
+    """Lấy danh sách các tên khoa phòng duy nhất có trong dữ liệu đối soát (gồm cả Khoa điều trị & Khoa thực hiện)"""
     depts = db.query(Record.ten_khoa).distinct().all()
-    dept_names = [d[0] for d in depts if d[0]]
+    depts_th = db.query(Record.khoa_thuc_hien).distinct().all()
+    dept_set = {d[0] for d in depts if d[0]} | {d[0] for d in depts_th if d[0]}
+    dept_names = list(dept_set)
     if not dept_names:
         dept_names = ["Khám bệnh", "Khoa Ngoại", "Khoa Nội", "Khoa Sản", "Khoa Nhi"]
     return sorted(dept_names)
@@ -1716,12 +1783,12 @@ def get_department_records(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Lấy danh sách các ca LỖI thuộc quản lý của khoa (chỉ đọc, sắp xếp ngày ra viện xa nhất đến mới nhất)"""
+    """Lấy danh sách các ca LỖI thuộc quản lý của khoa (cả Khoa điều trị và Khoa thực hiện)"""
     if not user.department_name:
         return []
         
     query = db.query(Record).filter(
-        Record.ten_khoa == user.department_name,
+        or_(Record.ten_khoa == user.department_name, Record.khoa_thuc_hien == user.department_name),
         Record.type_group == "LOI"
     )
     
@@ -1764,6 +1831,15 @@ def get_department_records(
     
     result = []
     for r in records:
+        is_dt = (r.ten_khoa == user.department_name)
+        is_th = (getattr(r, "khoa_thuc_hien", "") == user.department_name)
+        if is_dt and is_th:
+            dept_role = "Khoa điều trị & Thực hiện"
+        elif is_th:
+            dept_role = "Khoa thực hiện"
+        else:
+            dept_role = "Khoa điều trị"
+
         item = {
             "id": r.id,
             "ma_lk": r.ma_lk,
@@ -1780,21 +1856,19 @@ def get_department_records(
             "tong_tien": float(r.tong_tien or 0.0),
             "tien_bhyt": float(r.tien_bhyt or 0.0),
             "loai_ca": resolve_loai_ca(r),
+            "dept_role": dept_role,
             "root_cause": "Chưa rõ nguyên nhân (Hệ thống tự động quét)",
             "resolution": "Chờ phòng IT bổ sung hướng dẫn chi tiết",
             "requires_his_reset": False
         }
+        item.update(_record_detail_fields(r))
         
-        r_clean = re.sub(r'[^A-Z0-9]', '', str(r.maloi or "").upper())
-        matched_defs = defs_by_code.get(r_clean)
-        if matched_defs:
-            for d in matched_defs:
-                if not d.keyword or (d.keyword and r.motaloi and d.keyword in r.motaloi):
-                    item["root_cause"] = d.root_cause
-                    item["resolution"] = d.resolution
-                    item["requires_his_reset"] = d.requires_his_reset
-                    item["maloi"] = d.error_code
-                    break
+        matched_d = _match_error_definition(r, defs_by_code)
+        if matched_d:
+            item["root_cause"] = matched_d.root_cause
+            item["resolution"] = matched_d.resolution
+            item["requires_his_reset"] = matched_d.requires_his_reset
+            item["maloi"] = matched_d.error_code
         result.append(item)
     return result
 
@@ -1805,7 +1879,7 @@ def get_department_stats(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Thống kê theo tháng cho khoa lâm sàng: tổng lỗi, đã xử lý, chưa xử lý, quá 7 ngày, số lần đối soát"""
+    """Thống kê theo tháng cho khoa lâm sàng (gồm cả Khoa điều trị và Khoa thực hiện)"""
     if not user.department_name:
         return {"month": month or "", "total_loi": 0, "resolved": 0, "pending": 0, "overdue_7_days": 0, "sync_count": 0}
 
@@ -1826,8 +1900,9 @@ def get_department_stats(
     else:
         month_end = datetime.date(year, mon + 1, 1)
 
+    dept_filter = or_(Record.ten_khoa == user.department_name, Record.khoa_thuc_hien == user.department_name)
     base_query = db.query(Record).filter(
-        Record.ten_khoa == user.department_name,
+        dept_filter,
         Record.type_group == "LOI",
         Record.ngay_ra_vien >= month_start,
         Record.ngay_ra_vien < month_end
@@ -1847,7 +1922,7 @@ def get_department_stats(
 
     # Đếm số lần đối soát có tạo record LOI thuộc khoa trong tháng
     sync_dates = db.query(Record.ngay_doi_soat).filter(
-        Record.ten_khoa == user.department_name,
+        dept_filter,
         Record.type_group == "LOI",
         Record.ngay_doi_soat >= month_start,
         Record.ngay_doi_soat < month_end
@@ -1870,7 +1945,7 @@ def export_department_loi(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Xuất file Excel danh sách lỗi BHYT của khoa theo tháng"""
+    """Xuất file Excel danh sách lỗi BHYT của khoa theo tháng (cả Khoa điều trị và Khoa thực hiện)"""
     if not user.department_name:
         raise HTTPException(status_code=400, detail="Tài khoản chưa được gán khoa phòng.")
 
@@ -1890,7 +1965,7 @@ def export_department_loi(
         month_end = datetime.date(year, mon + 1, 1)
 
     records = db.query(Record).filter(
-        Record.ten_khoa == user.department_name,
+        or_(Record.ten_khoa == user.department_name, Record.khoa_thuc_hien == user.department_name),
         Record.type_group == "LOI",
         Record.status != "RESOLVED",
         Record.ngay_ra_vien >= month_start,
@@ -1899,7 +1974,6 @@ def export_department_loi(
 
     data = []
     for r in records:
-        status_text = "Đã xử lý" if r.status == "RESOLVED" else "Chưa xử lý"
         days_overdue = ""
         if r.ngay_ra_vien and r.status != "RESOLVED":
             diff = (today - r.ngay_ra_vien).days
@@ -1912,10 +1986,16 @@ def export_department_loi(
             "MA_LK": r.ma_lk,
             "Họ tên": r.ho_ten,
             "Mã thẻ BHYT": r.ma_the,
+            "Khoa điều trị": r.ten_khoa or "",
             "Ngày ra viện": r.ngay_ra_vien,
             "Loại ca": resolve_loai_ca(r),
             "Mã lỗi": r.maloi,
             "Mô tả lỗi": r.motaloi,
+            "Tên dịch vụ": getattr(r, "ten_dich_vu", "") or "",
+            "Ngày y lệnh": getattr(r, "ngay_yl", "") or "",
+            "Ngày kết quả": getattr(r, "ngay_kq", "") or "",
+            "Người thực hiện": getattr(r, "nguoi_thuc_hien", "") or "",
+            "Khoa thực hiện": getattr(r, "khoa_thuc_hien", "") or "",
             "Tổng tiền": float(r.tong_tien or 0.0),
             "Tiền BHYT": float(r.tien_bhyt or 0.0),
             "Cảnh báo": days_overdue,
@@ -2117,19 +2197,66 @@ def get_admin_loi_records(
             "resolution": "Chờ phòng IT bổ sung hướng dẫn chi tiết",
             "requires_his_reset": False
         }
-        
-        r_clean = re.sub(r'[^A-Z0-9]', '', str(r.maloi or "").upper())
-        matched_defs = defs_by_code.get(r_clean)
-        if matched_defs:
-            for d in matched_defs:
-                if not d.keyword or (d.keyword and r.motaloi and d.keyword in r.motaloi):
-                    item["root_cause"] = d.root_cause
-                    item["resolution"] = d.resolution
-                    item["requires_his_reset"] = d.requires_his_reset
-                    item["maloi"] = d.error_code
-                    break
+        item.update(_record_detail_fields(r))
+
+        matched_d = _match_error_definition(r, defs_by_code)
+        if matched_d:
+            item["root_cause"] = matched_d.root_cause
+            item["resolution"] = matched_d.resolution
+            item["requires_his_reset"] = matched_d.requires_his_reset
+            item["maloi"] = matched_d.error_code
         result.append(item)
     return result
+
+
+@app.post("/api/records/admin/loi/enrich-ma-may")
+async def enrich_admin_loi_ma_may(
+    payload: Optional[dict] = None,
+    user: User = Depends(require_admin),
+):
+    """Tra cứu lại/bổ sung thông tin dịch vụ, người thực hiện, khoa thực hiện từ XML3_CV130 cho các lỗi Mã máy."""
+    body = payload or {}
+    from_date = body.get("from_date")
+    to_date = body.get("to_date")
+    force_refresh = bool(body.get("force_refresh", True))
+
+    def _run_enrich_sync():
+        local_db = SessionLocal()
+        try:
+            query = local_db.query(Record).filter(
+                Record.type_group == "LOI",
+                Record.status != "RESOLVED",
+            )
+            fd = normalize_date_to_iso(from_date)
+            if fd:
+                query = query.filter(Record.ngay_ra_vien >= fd)
+            td = normalize_date_to_iso(to_date)
+            if td:
+                query = query.filter(Record.ngay_ra_vien <= td)
+            target_recs = query.all()
+            cfg_dict = _build_his_cfg_dict(local_db)
+            if not cfg_dict or not cfg_dict.get("server") or not cfg_dict.get("database"):
+                raise ValueError("Chưa cấu hình kết nối SQL Server HIS (eHospital_ThienHanh).")
+            return ma_may_lookup_service.enrich_ma_may_records(
+                local_db,
+                cfg_dict,
+                records=target_recs,
+                force_refresh=force_refresh,
+            )
+        finally:
+            local_db.close()
+
+    try:
+        res = await asyncio.to_thread(_run_enrich_sync)
+        return {
+            "status": "success",
+            "target_count": res.get("target_count", 0),
+            "enriched_count": res.get("enriched_count", 0),
+            "lookup_rows": res.get("lookup_rows", 0),
+            "message": f"Đã tra cứu xong {res.get('enriched_count', 0)}/{res.get('target_count', 0)} dòng lỗi Mã máy từ SQL Server.",
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Lỗi tra cứu Mã máy SQL: {str(e)}")
 
 
 @app.get("/api/records/admin/fail")
@@ -2733,7 +2860,7 @@ def export_loi_list(
     user: User = Depends(require_admin),
     db: Session = Depends(get_db)
 ):
-    """Xuất file Excel danh sách các ca bị LỖI kèm thông tin bệnh án"""
+    """Xuất file Excel danh sách các ca bị LỖI chuẩn hóa 4 sheet (Lỗi chung, Vi tính, Lỗi thầu thuốc, Tra cứu)"""
     query = db.query(Record).filter(
         Record.type_group == "LOI",
         Record.status != "RESOLVED"
@@ -2748,36 +2875,9 @@ def export_loi_list(
             query = query.filter(Record.ngay_ra_vien <= td)
             
     records = query.order_by(Record.ngay_ra_vien.asc()).all()
-    
-    data = []
-    for r in records:
-        data.append({
-            "Loại ca": resolve_loai_ca(r),
-            "MA_LK": r.ma_lk,
-            "Họ tên": r.ho_ten,
-            "Mã thẻ": r.ma_the,
-            "Tên khoa": r.ten_khoa,
-            "Mã y tế": r.ma_y_te,
-            "Ngày ra viện": r.ngay_ra_vien,
-            "Ngày ra": r.ngay_ra,
-            "MALOI": r.maloi,
-            "MOTALOI": r.motaloi,
-            "Tổng tiền": float(r.tong_tien or 0.0),
-            "Tiền BHYT": float(r.tien_bhyt or 0.0),
-            "Ý kiến khoa giải trình": r.note or ""
-        })
-        
-    df = pd.DataFrame(data)
-    if not df.empty:
-        mask_thau_thuoc = (
-            df["MALOI"].astype(str).str.upper().str.contains("TT_THAU|MA_THUOC", na=False) |
-            df["MOTALOI"].astype(str).str.upper().str.contains("TT_THAU|MA_THUOC", na=False)
-        )
-        df_thau_thuoc = df[mask_thau_thuoc]
-        df_chung = df[~mask_thau_thuoc]
-    else:
-        df_thau_thuoc = pd.DataFrame(columns=df.columns)
-        df_chung = df
+
+    # Tự động tra cứu bổ sung cho các ca lỗi Mã máy chưa có thông tin chi tiết (best-effort)
+    _enrich_ma_may_safe(db, records=records, force_refresh=False)
 
     date_suffix = ""
     fd_parsed = None
@@ -2808,11 +2908,7 @@ def export_loi_list(
 
     filename = f"DANH_SACH_KEM_LOI{date_suffix}.xlsx"
     out_path = os.path.join(UPLOAD_DIR, f"DANH_SACH_KEM_LOI{date_suffix}_export.xlsx")
-    with pd.ExcelWriter(out_path, engine="openpyxl") as writer:
-        df_chung.to_excel(writer, sheet_name="Lỗi chung", index=False)
-        df_thau_thuoc.to_excel(writer, sheet_name="Lỗi thầu thuốc", index=False)
-        excel_service.apply_text_format_to_ma_lk_columns(writer.sheets["Lỗi chung"])
-        excel_service.apply_text_format_to_ma_lk_columns(writer.sheets["Lỗi thầu thuốc"])
+    ma_may_lookup_service.write_loi_4sheet_excel(records, out_path, resolve_loai_ca_fn=resolve_loai_ca)
 
     return FileResponse(out_path, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", filename=filename)
 
@@ -3112,217 +3208,6 @@ def trigger_daily_error_webhook(
 
 
 # ==========================================
-# API: XML VALIDATOR INTEGRATION
-# ==========================================
-import json
-import urllib.request
-import urllib.parse
-
-def get_validator_output_dir():
-    try:
-        config_path = os.path.join(os.path.dirname(__file__), "xml_validator", "config.json")
-        if os.path.exists(config_path):
-            with open(config_path, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-                out_dir = cfg.get("output_dir", "Output")
-                if not os.path.isabs(out_dir):
-                    return os.path.abspath(os.path.join(os.path.dirname(__file__), "xml_validator", out_dir))
-                return out_dir
-    except Exception:
-        pass
-    return os.path.abspath(os.path.join(os.path.dirname(__file__), "xml_validator", "Output"))
-
-def get_validator_input_dir():
-    try:
-        config_path = os.path.join(os.path.dirname(__file__), "xml_validator", "config.json")
-        if os.path.exists(config_path):
-            with open(config_path, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-                in_dir = cfg.get("input_dir", "Input")
-                if not os.path.isabs(in_dir):
-                    return os.path.abspath(os.path.join(os.path.dirname(__file__), "xml_validator", in_dir))
-                return in_dir
-    except Exception:
-        pass
-    return os.path.abspath(os.path.join(os.path.dirname(__file__), "xml_validator", "Input"))
-
-XML_PROGRESS = {
-    "status": "idle",
-    "total_files": 0,
-    "processed_files": 0,
-    "percent": 0,
-    "message": ""
-}
-
-def run_direct_validation_scan():
-    global XML_PROGRESS
-    try:
-        XML_PROGRESS["status"] = "scanning"
-        XML_PROGRESS["percent"] = 0
-        XML_PROGRESS["message"] = "Bắt đầu quét và phân tích XML..."
-        
-        input_dir = get_validator_input_dir()
-        output_dir = get_validator_output_dir()
-        
-        os.makedirs(input_dir, exist_ok=True)
-        os.makedirs(output_dir, exist_ok=True)
-        
-        def progress_cb(idx, total, filename_msg):
-            pct = int((idx / total) * 60) if total > 0 else 0
-            XML_PROGRESS["total_files"] = total
-            XML_PROGRESS["processed_files"] = idx
-            XML_PROGRESS["percent"] = pct
-            XML_PROGRESS["message"] = f"[{idx}/{total}] Đang đọc {filename_msg}..."
-            
-        from xml_validator.xml_parser import group_xml_files
-        grouped_data, invalid_files = group_xml_files(input_dir, progress_callback=progress_cb)
-        
-        XML_PROGRESS["percent"] = 60
-        XML_PROGRESS["message"] = "Đang áp dụng 26 quy tắc kiểm tra lỗi BHYT..."
-        
-        from xml_validator.rule_engine import XMLRuleEngine
-        engine = XMLRuleEngine()
-        rule_errors = []
-        total_p = len(grouped_data)
-        
-        for idx, (ma_lk, xmls) in enumerate(grouped_data.items()):
-            errors = engine.check_rules(ma_lk, xmls)
-            rule_errors.extend(errors)
-            pct_rules = 60 + int(((idx + 1) / total_p) * 30) if total_p > 0 else 90
-            XML_PROGRESS["percent"] = pct_rules
-            XML_PROGRESS["message"] = f"Đang đối chiếu quy tắc cho bệnh nhân: {ma_lk} ({idx+1}/{total_p})"
-            
-        XML_PROGRESS["percent"] = 90
-        XML_PROGRESS["message"] = "Đang khởi tạo tệp báo cáo Excel và JSON..."
-        
-        from xml_validator.report_generator import generate_reports
-        excel_path, json_path = generate_reports(grouped_data, rule_errors, invalid_files, output_dir)
-        
-        XML_PROGRESS["status"] = "completed"
-        XML_PROGRESS["percent"] = 100
-        XML_PROGRESS["message"] = f"Hoàn tất! Quét xong {total_p} bệnh nhân. Tìm thấy {len(rule_errors) + len(invalid_files)} lỗi."
-        
-    except Exception as e:
-        print(f"[!] Direct scan error: {e}")
-        XML_PROGRESS["status"] = "error"
-        XML_PROGRESS["percent"] = 0
-        XML_PROGRESS["message"] = f"Gặp sự cố lỗi: {str(e)}"
-
-@app.get("/api/admin/xml-validator/status")
-def get_main_validator_status(user: User = Depends(require_admin)):
-    return {
-        "watcher_running": False,
-        "input_dir": get_validator_input_dir(),
-        "output_dir": get_validator_output_dir()
-    }
-
-@app.post("/api/admin/xml-validator/toggle")
-def toggle_main_validator(enable: bool, user: User = Depends(require_admin)):
-    return {"watcher_running": False, "message": "Tính năng Watcher đã được vô hiệu hóa để chạy trực tiếp."}
-
-@app.post("/api/admin/xml-validator/trigger")
-def trigger_main_validator(background_tasks: BackgroundTasks, user: User = Depends(require_admin)):
-    global XML_PROGRESS
-    if XML_PROGRESS["status"] == "scanning":
-        return {"status": "scanning", "message": "Tiến trình quét đang chạy."}
-    
-    background_tasks.add_task(run_direct_validation_scan)
-    return {"status": "scanning", "message": "Đã kích hoạt tiến trình quét đối soát trực tiếp."}
-
-@app.get("/api/admin/xml-validator/config")
-def get_main_validator_config(user: User = Depends(require_admin)):
-    return {
-        "input_dir": get_validator_input_dir(),
-        "output_dir": get_validator_output_dir(),
-        "api_port": 8000
-    }
-
-@app.post("/api/admin/xml-validator/config")
-def update_main_validator_config(new_config: dict, user: User = Depends(require_admin)):
-    config_path = os.path.join(os.path.dirname(__file__), "xml_validator", "config.json")
-    try:
-        cfg = {}
-        if os.path.exists(config_path):
-            with open(config_path, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-        cfg["input_dir"] = new_config.get("input_dir", cfg.get("input_dir", "Input"))
-        cfg["output_dir"] = new_config.get("output_dir", cfg.get("output_dir", "Output"))
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Không thể cập nhật cấu hình: {str(e)}")
-    return {
-        "status": "success",
-        "input_dir": get_validator_input_dir(),
-        "output_dir": get_validator_output_dir(),
-        "watcher_running": False
-    }
-
-@app.get("/api/admin/xml-validator/progress")
-def get_main_validator_progress(user: User = Depends(require_admin)):
-    global XML_PROGRESS
-    return XML_PROGRESS
-
-@app.get("/api/admin/xml-validator/results")
-def get_xml_validator_results(user: User = Depends(require_admin)):
-    output_dir = get_validator_output_dir()
-    json_path = os.path.join(output_dir, "ket_qua.json")
-    if not os.path.exists(json_path):
-        return {"summary": {"total_patients": 0, "total_files": 0, "error_patients": 0, "error_count": 0, "scan_time": "Chưa quét"}, "errors": []}
-    try:
-        with open(json_path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Không thể đọc kết quả: {str(e)}")
-
-@app.post("/api/admin/xml-validator/upload")
-async def upload_xml_files(background_tasks: BackgroundTasks, files: list[UploadFile] = File(...), user: User = Depends(require_admin)):
-    input_dir = get_validator_input_dir()
-    os.makedirs(input_dir, exist_ok=True)
-    
-    # Xóa toàn bộ file XML cũ trong thư mục Input để tránh nhiễu dữ liệu cũ
-    try:
-        for f_name in os.listdir(input_dir):
-            if f_name.lower().endswith(".xml"):
-                os.remove(os.path.join(input_dir, f_name))
-    except Exception as e:
-        print(f"Error clearing input dir: {str(e)}")
-        
-    # Lưu các file XML mới
-    saved_count = 0
-    for file in files:
-        if not file.filename.lower().endswith(".xml"):
-            continue
-        file_path = os.path.join(input_dir, os.path.basename(file.filename))
-        content = await file.read()
-        with open(file_path, "wb") as f:
-            f.write(content)
-        saved_count += 1
-        
-    if saved_count == 0:
-        raise HTTPException(status_code=400, detail="Không có tệp XML hợp lệ nào được tải lên.")
-        
-    # Kích hoạt quét đối soát ngay lập tức
-    global XML_PROGRESS
-    if XML_PROGRESS["status"] != "scanning":
-        background_tasks.add_task(run_direct_validation_scan)
-        
-    return {"status": "success", "message": f"Tải lên thành công {saved_count} tệp và kích hoạt quét đối soát."}
-
-@app.get("/api/admin/xml-validator/download")
-def download_xml_validator_report(user: User = Depends(require_admin)):
-    output_dir = get_validator_output_dir()
-    excel_path = os.path.join(output_dir, "TongHopLoi.xlsx")
-    if not os.path.exists(excel_path):
-        raise HTTPException(status_code=404, detail="Chưa có file báo cáo lỗi Excel. Vui lòng chạy phân tích trước.")
-    return FileResponse(
-        excel_path,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        filename="TongHopLoi.xlsx"
-    )
-
-
-# ==========================================
 # API: USERS / DEPARTMENTS MANAGEMENT
 # ==========================================
 
@@ -3474,7 +3359,7 @@ def get_archive_errors(
     query = db.query(ErrorHistoryArchive)
     
     if user.role != "admin" and user.department_name:
-        query = query.filter(ErrorHistoryArchive.ten_khoa == user.department_name)
+        query = query.filter(or_(ErrorHistoryArchive.ten_khoa == user.department_name, ErrorHistoryArchive.khoa_thuc_hien == user.department_name))
     elif ten_khoa != "all" and ten_khoa.strip():
         query = query.filter(ErrorHistoryArchive.ten_khoa == ten_khoa.strip())
         
@@ -3514,6 +3399,11 @@ def get_archive_errors(
             "ngay_ra_vien": item.ngay_ra_vien.strftime("%d/%m/%Y") if item.ngay_ra_vien else "",
             "maloi": item.maloi or "",
             "motaloi": item.motaloi or "",
+            "ten_dich_vu": getattr(item, "ten_dich_vu", "") or "",
+            "ngay_yl": getattr(item, "ngay_yl", "") or "",
+            "ngay_kq": getattr(item, "ngay_kq", "") or "",
+            "nguoi_thuc_hien": getattr(item, "nguoi_thuc_hien", "") or "",
+            "khoa_thuc_hien": getattr(item, "khoa_thuc_hien", "") or "",
             "ngay_doi_soat": item.ngay_doi_soat.strftime("%d/%m/%Y") if item.ngay_doi_soat else "",
             "thang_doi_soat": item.thang_doi_soat or "",
             "tong_tien": float(item.tong_tien or 0.0),
@@ -3540,7 +3430,7 @@ def get_archive_months(
 ):
     query = db.query(ErrorHistoryArchive.thang_doi_soat).distinct()
     if user.role != "admin" and user.department_name:
-        query = query.filter(ErrorHistoryArchive.ten_khoa == user.department_name)
+        query = query.filter(or_(ErrorHistoryArchive.ten_khoa == user.department_name, ErrorHistoryArchive.khoa_thuc_hien == user.department_name))
     months = [r[0] for r in query.all() if r[0]]
     months.sort(reverse=True)
     return {"months": months}
@@ -3554,7 +3444,7 @@ def get_archive_stats(
 ):
     query = db.query(ErrorHistoryArchive)
     if user.role != "admin" and user.department_name:
-        query = query.filter(ErrorHistoryArchive.ten_khoa == user.department_name)
+        query = query.filter(or_(ErrorHistoryArchive.ten_khoa == user.department_name, ErrorHistoryArchive.khoa_thuc_hien == user.department_name))
     elif ten_khoa != "all" and ten_khoa.strip():
         query = query.filter(ErrorHistoryArchive.ten_khoa == ten_khoa.strip())
         
@@ -3626,7 +3516,7 @@ def export_archive_errors(
 ):
     query = db.query(ErrorHistoryArchive)
     if user.role != "admin" and user.department_name:
-        query = query.filter(ErrorHistoryArchive.ten_khoa == user.department_name)
+        query = query.filter(or_(ErrorHistoryArchive.ten_khoa == user.department_name, ErrorHistoryArchive.khoa_thuc_hien == user.department_name))
     elif ten_khoa != "all" and ten_khoa.strip():
         query = query.filter(ErrorHistoryArchive.ten_khoa == ten_khoa.strip())
         
@@ -3686,22 +3576,27 @@ def export_archive_errors(
 
 @app.get("/api/client/download-runner")
 def download_client_runner_package():
-    """Tạo và tải về gói CheckBHYT_Client_Runner.zip cho máy trạm."""
+    """Tạo và tải về gói CheckBHYT_Client_Runner.zip cho máy trạm (kèm lõi RPA portal_automation.py)."""
     import zipfile
-    client_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "client_runner")
+    client_dir = os.path.join(os.path.dirname(BASE_DIR), "client_runner")
     if not os.path.exists(client_dir):
         raise HTTPException(status_code=404, detail="Không tìm thấy thư mục client_runner")
 
     zip_buffer = BytesIO()
     with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
         for root, dirs, files in os.walk(client_dir):
-            if "__pycache__" in root or ".git" in root or "downloaded_temp" in root:
-                continue
+            dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git", "downloaded_temp", "browser_session")]
             for file in files:
+                if file == "client_config.json":
+                    continue
                 if file.endswith((".py", ".bat", ".txt", ".json", ".md")):
                     file_path = os.path.join(root, file)
                     arcname = os.path.relpath(file_path, client_dir)
                     zip_file.write(file_path, arcname)
+
+        core_rpa_path = os.path.join(BASE_DIR, "services", "portal_automation.py")
+        if os.path.exists(core_rpa_path):
+            zip_file.write(core_rpa_path, "portal_automation.py")
 
     zip_buffer.seek(0)
     return Response(

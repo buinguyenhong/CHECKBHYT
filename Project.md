@@ -16,18 +16,14 @@ CheckBHYT hiện được định hướng là **LAN WebApp nội bộ bệnh vi
 - Sinh câu lệnh SQL reset cờ xuất dữ liệu để hệ thống gửi XML bên ngoài gửi lại.
 - Xuất báo cáo Excel phục vụ kiểm tra và lưu trữ.
 
-Bản desktop PySide6 cũ vẫn còn trong repo để tham chiếu nghiệp vụ:
-
-- `main.py`
-- `main02022026.py`
-- `KiemTraGuiBHYT.spec`
-
-Tuy nhiên hướng phát triển chính từ hiện tại là:
+Hệ thống hiện đã loại bỏ hoàn toàn bản desktop PySide6 cũ (`main.py`, `main02022026.py`, `KiemTraGuiBHYT.spec`) và mô-đun XML Validator V1 để tập trung phát triển thống nhất trên kiến trúc LAN WebApp:
 
 - `web_app/main.py`
 - `web_app/run.py`
 - `web_app/services/*`
+- `web_app/xml_validator_v2/*`
 - `web_app/templates/*`
+- `portal_downloader/*` & `client_runner/*`
 - `LaunchWebBHYT.py`
 
 ## 2. Mô hình triển khai thực tế
@@ -67,13 +63,11 @@ Backend webapp:
 
 Desktop/launcher:
 
-- `LaunchWebBHYT.py`: launcher Tkinter để cài dependency, chọn thư mục, chọn port, khởi động/dừng server nền.
-- PySide6 vẫn tồn tại cho bản desktop cũ, không phải hướng phát triển chính.
-- PyInstaller có thể dùng khi cần đóng gói công cụ phụ trợ.
+- `LaunchWebBHYT.py`: launcher Tkinter để cài dependency, chọn thư mục, chọn port, khởi động/dừng server nền và đăng ký tự động chạy Windows Task Scheduler.
 
 File quan trọng:
 
-- `requirements.txt`: danh sách thư viện.
+- `requirements.txt`: danh sách 12 thư viện tinh gọn dành riêng cho LAN WebApp & Playwright RPA (`fastapi`, `uvicorn`, `jinja2`, `python-multipart`, `sqlalchemy`, `pandas`, `openpyxl`, `pyodbc`, `playwright`, `ddddocr`, `httpx`, `requests`).
 - `INSTALL_WEB.md`: hướng dẫn triển khai webapp.
 - `web_app/run.py`: entry point chạy server LAN.
 - `web_app/main.py`: FastAPI app, routes, API, scheduler, seed dữ liệu mặc định, tích hợp trực tiếp XML Validator chạy nền qua BackgroundTasks, API tải Client RPA Runner.
@@ -83,6 +77,7 @@ File quan trọng:
 - `web_app/services/his_service.py`: kết nối SQL HIS, cache, chuẩn hóa SQL, sinh reset SQL.
 - `web_app/services/excel_service.py`: đọc `listbh.xlsx`, `HoSoLoiChiTiet.xlsx`.
 - `web_app/services/compare_service.py`: logic đối soát và lưu trạng thái.
+- `web_app/services/ma_may_lookup_service.py`: dịch vụ tự động nhận diện lỗi `MA_MAY`, truy vấn Read-Only (`WITH (NOLOCK)`) bảng `XML3_CV130`, `XML1_CV130`, `NhanVien`, `DM_PhongBan` trên `eHospital_ThienHanh` (fallback sang CSDL XML nếu tách DB), khớp chính xác 2 tầng (STT / thứ tự xuất hiện `COUNTIFS`) và xuất Excel danh sách lỗi chuẩn 4 sheet (`Lỗi chung`, `Vi tính`, `Lỗi thầu thuốc`, `Tra cứu`).
 - `web_app/services/portal_automation.py`: module Playwright RPA tự động hóa Cổng BHYT thế hệ mới (Native Chrome/Edge, Auto-OCR + Cầu nối Captcha phân luồng token về máy trạm, Monotonic Log SSE, nút Dừng luồng khẩn cấp, Luồng C Direct URL, Luồng B cả tháng timeout 1200s kèm Heartbeat).
 - `portal_downloader/`: bộ công cụ tải & gộp hồ sơ BHYT chạy trực tiếp tại chỗ trên máy đang thao tác (`downloader_server.py`, `Chay_Tool_Tai_BHYT.bat`, `templates/index.html`), hỗ trợ Auto-OCR và Popup xác thực Captcha trực tiếp, bật trình duyệt trước mặt người dùng và 1-click gửi file lên Máy chủ CHECKBHYT để đối soát CSDL.
 - `Chay_Tool_Tai_BHYT.bat`: tệp thực thi 1-click tại thư mục gốc khởi động nhanh công cụ tải dữ liệu BHYT cục bộ.
@@ -102,14 +97,15 @@ File quan trọng:
 - `web_app/templates/login.html`: đăng nhập.
 
 
-File sinh trong runtime:
+File sinh trong runtime (cố định tuyệt đối theo `BASE_DIR` trong `web_app/`):
 
-- `web_app/app_state.db` hoặc `app_state.db` tùy thư mục chạy: SQLite lưu trạng thái.
-- `web_app/uploaded_files/` hoặc `uploaded_files/`: file Excel upload và file export.
-- `web_app/cache_sql/` hoặc `cache_sql/`: cache dữ liệu SQL HIS.
+- `web_app/app_state.db`: SQLite lưu trạng thái Nhánh A.
+- `web_app/xml_validation_v2.db`: SQLite lưu kết quả & snapshot Nhánh B (Tab 9).
+- `web_app/uploaded_files/`: file Excel upload và file export.
+- `web_app/cache_sql/`: cache dữ liệu SQL HIS.
 - `launcher_config.json`: cấu hình launcher.
 
-Lưu ý: do một số đường dẫn hiện dùng relative path, nên nên chạy bằng `python web_app/run.py` hoặc launcher để `run.py` tự chuyển working directory vào `web_app`.
+Lưu ý: `web_app/database.py` và `web_app/main.py` sử dụng đường dẫn tuyệt đối theo `BASE_DIR` (`os.path.dirname(os.path.abspath(__file__))`), đảm bảo không phát sinh CSDL hoặc thư mục upload thừa khi chạy hoặc import từ bất kỳ thư mục làm việc nào; vẫn khuyến nghị khởi chạy bằng `python web_app/run.py` hoặc `LaunchWebBHYT.py`.
 
 ## 4. Tài khoản và phân quyền
 
@@ -211,27 +207,26 @@ Quy tắc chuẩn hóa `MA_LK`:
 - Nếu null/NaN thì đưa về chuỗi rỗng.
 - Ép sang chuỗi.
 - `strip()` khoảng trắng đầu cuối.
-- Thay `_CC` bằng `/CC`.
+- Thay toàn bộ `_CC`/`_cc` bằng `/CC` (case-insensitive regex).
 
 Ngoại trú:
 
 - `Loại ca` = `Ngoại trú`
-- `MA_LK` = `Column4`
+- `MA_LK` = `column4` (fallback `SoPhieu_BA`, `sobenhan`, `ma_lk`)
 - `Họ tên` = `TenBenhNhan`
 - `Mã thẻ` = `SoBHYT`
-- `Tên khoa` = `Khám bệnh`
-- `Mã y tế` = `SoPhieuThanhToanNgoaiTru`
+- `Tên khoa` = lấy từ cột `Ten_Phong_Kham` / `TenKhoa` của SP; nếu SP chưa trả về thì `fetch_phong_kham_ngoai_tru()` tự động truy vấn bảng `KhamBenh` + `TiepNhan` + `DM_PhongBan`, fallback về `"Khám bệnh"` nếu rỗng.
+- `Mã y tế` = `ma_bn` (fallback `SoPhieuThanhToanNgoaiTru`)
 - `Ngày ra viện` = `NgayRa`
 
 Nội trú:
 
 - `Loại ca` = `Nội trú`
-- `MA_LK` = `SoPhieu_BA`
-- Nếu `SoPhieu_BA` bắt đầu bằng `A`, bỏ chữ `A` đầu trước khi so sánh/reset.
+- `MA_LK` = `column4` / `sobenhan` / `SoPhieu_BA` / `ma_lk` (chuẩn hóa `_cc` $\rightarrow$ `/CC` qua `chuan_hoa_ma_lk()`)
 - `Họ tên` = `TenBenhNhan`
 - `Mã thẻ` = `SoBHYT`
 - `Tên khoa` = `khoadieutri`
-- `Mã y tế` = rỗng
+- `Mã y tế` = `ma_bn` (hoặc rỗng nếu không có)
 - `Ngày ra viện` = `NgayRa`
 
 Sau khi ghép ngoại trú và nội trú:
@@ -248,10 +243,10 @@ Các bảng chính:
 
 - `users`: tài khoản admin/khoa.
 - `app_config`: cấu hình kết nối SQL Server HIS, SP, tự đồng bộ, và thông tin đăng nhập tự động hóa Cổng BHYT (`portal_url`, `portal_ma_cskcb`, `portal_username`, `portal_password`).
-- `records`: hồ sơ đối soát và trạng thái xử lý hiện tại (gồm `ma_lk`, `ho_ten`, `ma_the`, `ten_khoa`, `loai_ca`, `ngay_ra_vien`, `tong_tien`, `tien_bhyt`, `maloi`, `motaloi`, `type_group`, `status`, `note`, `unlock_status`).
+- `records`: hồ sơ đối soát và trạng thái xử lý hiện tại (gồm `ma_lk`, `ho_ten`, `ma_the`, `ten_khoa`, `loai_ca`, `ngay_ra_vien`, `tong_tien`, `tien_bhyt`, `maloi`, `motaloi`, `ma_dich_vu`, `ten_dich_vu`, `ngay_yl`, `ngay_th_yl`, `ngay_kq`, `nguoi_thuc_hien`, `khoa_thuc_hien`, `ma_may`, `type_group`, `status`, `note`, `his_unlock_status`).
 - `record_logs`: nhật ký lịch sử thay đổi trạng thái/ghi chú từng ca.
-- `error_definitions`: danh mục hướng dẫn lỗi theo `MALOI` và từ khóa trong `MOTALOI`.
-- `error_history_archive`: cơ sở dữ liệu lưu trữ vĩnh viễn tất cả các dòng lỗi từng phát sinh qua các đợt đối soát (lưu `ma_lk`, `ho_ten`, `ma_the`, `ten_khoa`, `loai_ca`, `tong_tien`, `tien_bhyt`, `maloi`, `motaloi`, `thang_doi_soat`, `status`, `first_detected_at`, `resolved_at`, `resolved_by`, `note_history`).
+- `error_definitions`: danh mục hướng dẫn lỗi theo `MALOI` và từ khóa trong `MOTALOI` (đã bao gồm `MA_MAY`, `MA_DOITUONG_KCB`, `MA_THE_BHYT`).
+- `error_history_archive`: cơ sở dữ liệu lưu trữ vĩnh viễn tất cả các dòng lỗi từng phát sinh qua các đợt đối soát (lưu `ma_lk`, `ho_ten`, `ma_the`, `ten_khoa`, `loai_ca`, `tong_tien`, `tien_bhyt`, `maloi`, `motaloi`, `ma_dich_vu`, `ten_dich_vu`, `ngay_yl`, `ngay_th_yl`, `ngay_kq`, `nguoi_thuc_hien`, `khoa_thuc_hien`, `ma_may`, `thang_doi_soat`, `status`, `first_detected_at`, `resolved_at`, `resolved_by`, `note_history`).
 
 > **Quy tắc tổng hợp tài chính theo tháng:** Khi tính tổng chi phí (`tong_tien`) và tiền BHYT chi trả (`tien_bhyt`), hệ thống luôn gom nhóm và tính dựa trên **số ca bệnh duy nhất (`MA_LK`)**, không tính lặp theo dòng lỗi (một ca bệnh có thể phát sinh nhiều dòng lỗi khác nhau nhưng số tiền chỉ được tính một lần cho ca bệnh đó).
 
@@ -452,7 +447,7 @@ API lấy dữ liệu:
 
 Khoa chỉ thấy:
 
-- `Record.ten_khoa == user.department_name`
+- `(Record.ten_khoa == user.department_name) OR (Record.khoa_thuc_hien == user.department_name)` (hiển thị song song ở cả Khoa điều trị và Khoa thực hiện kèm nhãn vai trò `dept_role` và thông tin dịch vụ/người thực hiện đối với lỗi Mã máy)
 - `Record.type_group == "LOI"`
 
 Khoa xử lý:
@@ -521,8 +516,8 @@ Hệ thống hỗ trợ các loại export Excel và Webhook tự động:
 
 - `GET /api/export/sql_list`: Xuất toàn bộ danh sách nạp từ HIS SQL ở ngày đối soát gần nhất.
 - `GET /api/export/fail`: Xuất danh sách ca FAIL chưa giải quyết (hỗ trợ các tham số `from_date`, `to_date` để lọc theo ngày ra viện và cờ `include_resolved` để quyết định có xuất ca đã duyệt hay không).
-- `GET /api/export/loi`: Xuất danh sách tất cả các ca lỗi (`LOI`) chưa giải quyết trong hệ thống.
-- `GET /api/export/dept/loi`: Khoa lâm sàng xuất danh sách lỗi chưa giải quyết của riêng khoa mình theo tháng.
+- `GET /api/export/loi`: Xuất danh sách tất cả các ca lỗi (`LOI`) chưa giải quyết theo chuẩn **4 Sheet** (`Lỗi chung` điền giá trị trực tiếp 17 cột kèm sắp xếp theo `Ngày ra viện` $\rightarrow$ `MA_LK` $\rightarrow$ `Ngày y lệnh`; `Vi tính` tách lỗi lệch làm tròn tiền; `Lỗi thầu thuốc`; và `Tra cứu` chuẩn 11 cột khóa Text `@` cho `MA_LK`, `MA_BN`, `NGAY_YL`, `NGAY_TH_YL`, `NGAY_KQ`). Tự động bổ sung tra cứu Mã máy (`XML3_CV130`) trước khi xuất nếu còn thiếu.
+- `GET /api/export/dept/loi`: Khoa lâm sàng xuất danh sách lỗi chưa giải quyết theo tháng (bao gồm cả ca khoa là Khoa điều trị lẫn Khoa thực hiện, kèm cột `Tên dịch vụ`, `Ngày y lệnh`, `Ngày kết quả`, `Người thực hiện`, `Khoa thực hiện`).
 - `GET /api/export/monthly_summary`: Xuất báo cáo tổng hợp số ca XML và top 10 lỗi thường gặp theo từng tháng (đã chuẩn hóa loại trừ ca lỗi khỏi nhóm FAIL).
 - `GET /api/export/department_performance`: Xuất báo cáo phân tích hiệu suất sửa lỗi theo khoa phòng và phân tách từng sheet theo tháng (`Tháng MM-YYYY`), kèm dòng tổng cộng toàn viện.
 - `GET /api/export/daily-errors`: Xuất báo cáo tổng hợp lỗi theo ngày (Khoa - Số ca lỗi - Số lỗi - Số ca lỗi quá hạn > 7 ngày).
@@ -822,14 +817,9 @@ Nên cải thiện:
 - Scheduler chỉ chạy khi file nguồn mới hơn lần chạy trước.
 - Có cấu hình range tự động.
 
-### 12.9. Đường dẫn runtime
+### 12.9. Đường dẫn runtime (Đã chuẩn hóa theo `BASE_DIR`)
 
-Một số path hiện là relative.
-
-Nên cải thiện:
-
-- Tính đường dẫn theo `BASE_DIR = Path(__file__).resolve().parent`.
-- Đặt SQLite, upload, cache cố định dưới `web_app/data/`, `web_app/uploaded_files/`, `web_app/cache_sql/`.
+`web_app/database.py` (`DB_FILE`), `web_app/main.py` (`UPLOAD_DIR`), `web_app/services/his_service.py` (`CACHE_DIR`), `web_app/services/portal_automation.py` và `web_app/xml_validator_v2/db.py` (`VAL_DB_FILE`) đều đã cố định đường dẫn tuyệt đối theo thư mục `web_app/`, tránh sinh nhầm tệp DB hoặc `uploaded_files/` ở thư mục gốc.
 
 ### 12.10. Frontend khó bảo trì
 
@@ -1047,6 +1037,7 @@ Khoa:
 Admin xử lý:
 
 - `GET /api/records/admin/fail`
+- `POST /api/records/admin/loi/enrich-ma-may`
 - `POST /api/records/{record_id}/admin-resolve`
 - `POST /api/records/admin/fail/reset`
 - `POST /api/records/admin/fail/resolve-month`
@@ -1159,11 +1150,12 @@ Hệ thống cung cấp cơ chế tự động hóa dữ liệu từ Cổng BHYT
   2. **Nếu đang mở WebApp trực tiếp trên Máy chủ (Server)**: WebApp gọi API backend `/api/automation/flow-b` hoặc `/api/automation/flow-c` để chạy Chromium trên máy chủ.
   3. **Nếu đang ở Máy trạm nhưng chưa mở Client Runner**: WebApp hiển thị thông báo hướng dẫn bật `Chay_RPA_May_Tram.bat` để mở Chromium tại chỗ, hoặc cho phép tùy chọn chạy tạm thời trên máy chủ.
 
-### 19.2. Cấu trúc mô-đun Tự động hóa
-- `web_app/services/portal_automation.py`: Thực thi RPA trên backend Server.
-- `client_runner/client_agent.py`: Thực thi RPA và Local HTTP Bridge trên Máy trạm Client.
+### 19.2. Cấu trúc mô-đun Tự động hóa (Lõi RPA dùng chung)
+- `web_app/services/portal_automation.py`: Lõi RPA dùng chung (`PortalAutomationService`, `CaptchaManager`, `launch_native_browser`, các helper đọc/ghi/gộp Excel bảo toàn `MA_LK` và chuẩn hóa `_CC` $\rightarrow$ `/CC` có fallback độc lập cho máy trạm).
+- `portal_downloader/downloader_server.py`: Công cụ tải & gộp hồ sơ tại chỗ (`http://localhost:8765`), tái sử dụng trực tiếp `PortalAutomationService` & `CaptchaManager` từ lõi dùng chung.
+- `client_runner/client_agent.py`: Thực thi RPA và Local HTTP Bridge trên Máy trạm Client; sử dụng các helper dùng chung từ `portal_automation.py` (được đóng gói tự động kèm vào `CheckBHYT_Client_Runner.zip` qua `GET /api/client/download-runner`).
 - `client_runner/Cai_Dat_May_Tram.bat`: Script cài đặt 1-click cho máy trạm (thư viện + Chromium).
-- `client_runner/Chay_RPA_May_Tram.bat`: Script khởi chạy Client Runner trên máy trạm.
+- `client_runner/Chay_RPA_May_Tram.bat`: Script khởi chạy `client_agent.py` trên máy trạm (tương thích cả khi chạy trong repo lẫn khi giải nén gói `.zip` độc lập).
 
 ### 19.3. Quy trình chuẩn hóa Luồng B (Tải danh sách đề nghị thanh toán & Tải gộp listbh.xlsx)
 1. **Lựa chọn Kỳ quyết toán & Tháng:** 
@@ -1227,8 +1219,8 @@ Nhằm giải quyết triệt để vấn đề máy trạm không thể nhìn t
 
 Nhằm đảm bảo hệ thống phản hồi tức thì và không bị treo đứng khi số lượng hồ sơ tăng lớn (hàng chục nghìn records), kiến trúc được chuẩn hóa qua 3 tầng:
 
-### 20.1. Tầng Cơ sở dữ liệu (Database Indexing)
-- Duy trì chế độ `DELETE` journal mode tuần tự, an toàn dữ liệu tuyệt đối.
+### 20.1. Tầng Cơ sở dữ liệu (Database Indexing & WAL Mode)
+- Cấu hình SQLite `PRAGMA journal_mode=WAL;`, `PRAGMA synchronous=NORMAL;`, `PRAGMA busy_timeout=30000;` và `timeout=30` trên `web_app/database.py` để hỗ trợ đọc/ghi đồng thời an toàn không bị khóa DB (`database is locked`).
 - Thiết lập hệ thống Composite Indexes và Single Indexes trên bảng `records`:
   - `ix_records_type_status_ngay`: Index tổng hợp trên `(type_group, status, ngay_ra_vien)` phục vụ truy vấn danh sách LOI và FAIL theo khoảng ngày.
   - `ix_records_dept_type_status`: Index tổng hợp trên `(ten_khoa, type_group, status)` phục vụ riêng cho các khoa lâm sàng truy xuất hồ sơ theo khoa.

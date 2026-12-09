@@ -1158,8 +1158,9 @@
         <div class="panel">
             <div class="panel-header">
                 <h2>Danh sách dữ liệu lỗi (<span id="loiCountText">0</span> ca)</h2>
-                <div style="display:flex; gap:10px; align-items:center;">
-                    <button class="btn btn-danger" onclick="exportLoiData()">Xuất Excel dữ liệu lỗi</button>
+                <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                    <button class="btn btn-secondary" id="btnEnrichMaMay" onclick="enrichMaMayRecords()" style="padding:6px 14px; font-size:13px; background:#0f766e; color:#fff; border-color:#115e59;">🔍 Tra cứu Mã máy SQL</button>
+                    <button class="btn btn-danger" onclick="exportLoiData()">Xuất Excel dữ liệu lỗi (4 Sheet)</button>
                     <button class="btn btn-primary" onclick="fetchLoiRecords()" style="padding:6px 14px; font-size:13px;">Tải lại dữ liệu</button>
                 </div>
             </div>
@@ -1167,15 +1168,21 @@
             <!-- Search bar -->
             <div style="display:flex; gap:15px; align-items:center; background:rgba(255,255,255,0.02); border:1px solid var(--border-color); padding:12px 16px; border-radius:8px; margin-bottom:15px; flex-wrap:wrap;">
                 <div style="display:flex; align-items:center; gap:8px;">
-                    <label style="font-size:13px; color:var(--text-secondary); white-space:nowrap;">Khoa phòng:</label>
+                    <label style="font-size:13px; color:var(--text-secondary); white-space:nowrap;">Khoa ĐTrị:</label>
                     <select id="loi_filter_dept" class="form-control" style="width:180px; padding:6px 10px;" onchange="filterLoiTable()">
                         <option value="All">Tất cả các khoa</option>
+                    </select>
+                </div>
+                <div style="display:flex; align-items:center; gap:8px;">
+                    <label style="font-size:13px; color:var(--text-secondary); white-space:nowrap;">Khoa thực hiện:</label>
+                    <select id="loi_filter_kth" class="form-control" style="width:180px; padding:6px 10px;" onchange="filterLoiTable()">
+                        <option value="All">Tất cả khoa TH</option>
                     </select>
                 </div>
                 
                 <div style="display:flex; align-items:center; gap:8px; margin-left:auto;">
                     <label style="font-size:13px; color:var(--text-secondary); white-space:nowrap;">Tìm kiếm nhanh:</label>
-                    <input type="text" id="loi_search" class="form-control" style="width:220px; padding:6px 12px;" placeholder="Mã LK, Họ tên, Khoa, Mã lỗi..." oninput="filterLoiTable()">
+                    <input type="text" id="loi_search" class="form-control" style="width:240px; padding:6px 12px;" placeholder="Mã LK, Tên DV, Người TH, Khoa..." oninput="debouncedFilterLoi()">
                 </div>
             </div>
 
@@ -3185,12 +3192,12 @@
                 const data = await res.json();
                 allLoiRecords = data;
                 
-                // Populate departments dropdown dynamically
+                // Populate departments & executing departments dropdowns dynamically
                 const depts = new Set();
+                const execDepts = new Set();
                 data.forEach(r => {
-                    if (r.ten_khoa) {
-                        depts.add(r.ten_khoa);
-                    }
+                    if (r.ten_khoa) depts.add(r.ten_khoa);
+                    if (r.khoa_thuc_hien) execDepts.add(r.khoa_thuc_hien);
                 });
                 
                 const sortedDepts = Array.from(depts).sort();
@@ -3208,6 +3215,22 @@
                         deptSelect.value = savedSelectedDept;
                     } else {
                         deptSelect.value = 'All';
+                    }
+                }
+
+                const sortedExecDepts = Array.from(execDepts).sort();
+                const kthSelect = document.getElementById('loi_filter_kth');
+                const savedSelectedKth = kthSelect ? kthSelect.value : 'All';
+                let kthHtml = '<option value="All">Tất cả khoa TH</option>';
+                sortedExecDepts.forEach(d => {
+                    kthHtml += `<option value="${d}">${d}</option>`;
+                });
+                if (kthSelect) {
+                    kthSelect.innerHTML = kthHtml;
+                    if (Array.from(kthSelect.options).some(o => o.value === savedSelectedKth)) {
+                        kthSelect.value = savedSelectedKth;
+                    } else {
+                        kthSelect.value = 'All';
                     }
                 }
 
@@ -3232,10 +3255,13 @@
     function filterLoiTable() {
         const query = (document.getElementById('loi_search')?.value || '').toLowerCase().trim();
         const selectedDept = document.getElementById('loi_filter_dept')?.value || 'All';
+        const selectedKth = document.getElementById('loi_filter_kth')?.value || 'All';
         
         loiPagination.filtered = allLoiRecords.filter(r => {
             const matchesDept = (selectedDept === 'All') || (r.ten_khoa === selectedDept);
             if (!matchesDept) return false;
+            const matchesKth = (selectedKth === 'All') || (r.khoa_thuc_hien === selectedKth);
+            if (!matchesKth) return false;
             if (!query) return true;
             return (r.ma_lk && r.ma_lk.toLowerCase().includes(query)) ||
                    (r.ma_y_te && r.ma_y_te.toLowerCase().includes(query)) ||
@@ -3245,6 +3271,10 @@
                    (r.loai_ca && r.loai_ca.toLowerCase().includes(query)) ||
                    (r.maloi && r.maloi.toLowerCase().includes(query)) ||
                    (r.motaloi && r.motaloi.toLowerCase().includes(query)) ||
+                   (r.ten_dich_vu && r.ten_dich_vu.toLowerCase().includes(query)) ||
+                   (r.ma_dich_vu && r.ma_dich_vu.toLowerCase().includes(query)) ||
+                   (r.nguoi_thuc_hien && r.nguoi_thuc_hien.toLowerCase().includes(query)) ||
+                   (r.khoa_thuc_hien && r.khoa_thuc_hien.toLowerCase().includes(query)) ||
                    (r.root_cause && r.root_cause.toLowerCase().includes(query)) ||
                    (r.resolution && r.resolution.toLowerCase().includes(query)) ||
                    (r.note && r.note.toLowerCase().includes(query));
@@ -3252,6 +3282,41 @@
 
         loiPagination.currentPage = 1;
         renderLoiPage();
+    }
+
+    async function enrichMaMayRecords() {
+        const btn = document.getElementById('btnEnrichMaMay');
+        const fromDate = document.getElementById('sync_from')?.value || '';
+        const toDate = document.getElementById('sync_to')?.value || '';
+        if (btn) {
+            btn.disabled = true;
+            btn.innerText = '⏳ Đang tra cứu SQL...';
+        }
+        try {
+            const res = await fetch('/api/records/admin/loi/enrich-ma-may', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    from_date: fromDate ? fromDate.replace(/-/g, '') : null,
+                    to_date: toDate ? toDate.replace(/-/g, '') : null,
+                    force_refresh: true
+                })
+            });
+            const data = await res.json();
+            if (res.ok) {
+                alert(data.message || 'Tra cứu Mã máy hoàn tất!');
+                fetchLoiRecords();
+            } else {
+                alert('Lỗi: ' + (data.detail || 'Không thể tra cứu Mã máy SQL.'));
+            }
+        } catch (e) {
+            alert('Lỗi kết nối khi tra cứu Mã máy: ' + e.message);
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.innerText = '🔍 Tra cứu Mã máy SQL';
+            }
+        }
     }
 
     const debouncedFilterLoi = debounce(() => filterLoiTable(), 250);
@@ -3311,6 +3376,16 @@
             
             const ttStr = (r.tong_tien && r.tong_tien > 0) ? new Intl.NumberFormat('vi-VN').format(r.tong_tien) + ' đ' : '-';
             const tbStr = (r.tien_bhyt && r.tien_bhyt > 0) ? new Intl.NumberFormat('vi-VN').format(r.tien_bhyt) + ' đ' : '-';
+            let serviceDetailHtml = '';
+            if (r.ten_dich_vu || r.khoa_thuc_hien || r.nguoi_thuc_hien) {
+                serviceDetailHtml = `
+                    <div style="margin-top:6px; padding:5px 8px; background:rgba(20,184,166,0.08); border-left:3px solid #14b8a6; border-radius:4px; font-size:11.5px; line-height:1.4;">
+                        ${r.ten_dich_vu ? `<div><strong>DV:</strong> ${r.ten_dich_vu}</div>` : ''}
+                        ${(r.ngay_yl || r.ngay_kq) ? `<div><strong>YL:</strong> ${r.ngay_yl || '-'} | <strong>KQ:</strong> ${r.ngay_kq || '-'}</div>` : ''}
+                        ${(r.nguoi_thuc_hien || r.khoa_thuc_hien) ? `<div><strong>TH:</strong> ${r.nguoi_thuc_hien || '-'} <span style="color:#2dd4bf;">(${r.khoa_thuc_hien || '-'})</span></div>` : ''}
+                    </div>
+                `;
+            }
             
             tr.innerHTML = `
                 <td>${stt++}</td>
@@ -3321,10 +3396,10 @@
                 <td>${formattedDate}</td>
                 <td style="font-weight:600; color:#38bdf8;">${ttStr}</td>
                 <td style="font-weight:600; color:#34d399;">${tbStr}</td>
-                <td>${r.ten_khoa}</td>
+                <td>${r.ten_khoa}${r.khoa_thuc_hien && r.khoa_thuc_hien !== r.ten_khoa ? `<div style="font-size:11px; color:#2dd4bf; margin-top:2px;">TH: ${r.khoa_thuc_hien}</div>` : ''}</td>
                 <td>${r.loai_ca}</td>
                 <td><span class="badge" style="background:rgba(239,68,68,0.1); color:#f87171; font-weight:bold;">${r.maloi || ''}</span></td>
-                <td class="wrap-cell" style="max-width:260px;" title="${r.motaloi || ''}">${r.motaloi || ''}</td>
+                <td class="wrap-cell" style="max-width:280px;" title="${r.motaloi || ''}">${r.motaloi || ''}${serviceDetailHtml}</td>
                 <td class="wrap-cell" style="max-width:200px; color:var(--text-secondary);" title="${r.root_cause || ''}">${r.root_cause || ''}</td>
                 <td class="wrap-cell" style="max-width:200px; color:var(--success); font-weight:500;" title="${r.resolution || ''}">${r.resolution || ''}</td>
                 <td class="wrap-cell" style="max-width:180px; font-style:italic;">${r.note || '<span style="color:var(--text-secondary);">Chưa ghi chú</span>'}</td>

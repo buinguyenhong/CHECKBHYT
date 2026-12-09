@@ -36,6 +36,14 @@ def sync_archive_error(db: Session, rec: Record, resolved: bool = False, resolve
         arch.loai_ca = rec.loai_ca or arch.loai_ca
         arch.ma_y_te = rec.ma_y_te or arch.ma_y_te
         arch.ngay_ra_vien = rec.ngay_ra_vien or arch.ngay_ra_vien
+        arch.ma_dich_vu = getattr(rec, "ma_dich_vu", "") or arch.ma_dich_vu
+        arch.ten_dich_vu = getattr(rec, "ten_dich_vu", "") or arch.ten_dich_vu
+        arch.ngay_yl = getattr(rec, "ngay_yl", "") or arch.ngay_yl
+        arch.ngay_th_yl = getattr(rec, "ngay_th_yl", "") or arch.ngay_th_yl
+        arch.ngay_kq = getattr(rec, "ngay_kq", "") or arch.ngay_kq
+        arch.nguoi_thuc_hien = getattr(rec, "nguoi_thuc_hien", "") or arch.nguoi_thuc_hien
+        arch.khoa_thuc_hien = getattr(rec, "khoa_thuc_hien", "") or arch.khoa_thuc_hien
+        arch.ma_may = getattr(rec, "ma_may", "") or arch.ma_may
         if rec.tong_tien is not None and rec.tong_tien > 0:
             arch.tong_tien = rec.tong_tien
         if rec.tien_bhyt is not None and rec.tien_bhyt > 0:
@@ -61,6 +69,14 @@ def sync_archive_error(db: Session, rec: Record, resolved: bool = False, resolve
             tien_bhyt=rec.tien_bhyt or 0.0,
             maloi=rec_maloi,
             motaloi=rec.motaloi,
+            ma_dich_vu=getattr(rec, "ma_dich_vu", "") or "",
+            ten_dich_vu=getattr(rec, "ten_dich_vu", "") or "",
+            ngay_yl=getattr(rec, "ngay_yl", "") or "",
+            ngay_th_yl=getattr(rec, "ngay_th_yl", "") or "",
+            ngay_kq=getattr(rec, "ngay_kq", "") or "",
+            nguoi_thuc_hien=getattr(rec, "nguoi_thuc_hien", "") or "",
+            khoa_thuc_hien=getattr(rec, "khoa_thuc_hien", "") or "",
+            ma_may=getattr(rec, "ma_may", "") or "",
             ngay_doi_soat=rec.ngay_doi_soat or datetime.date.today(),
             thang_doi_soat=thang_str,
             status=target_status,
@@ -511,7 +527,8 @@ def process_comparison(
         "CAN_NANG", "GT_THE_DEN", "GT_THE_TU", "MA_DKBD", "MA_NOI_DEN", "SO_NGAY_DTRI", 
         "T_BNTT", "T_BNCCT", "T_BHTT", "THANH_TIEN_BH", "MA_GIUONG", "MA_NHOM", "TEN_DICH_VU", 
         "TT_THAU", "THOI_DIEM_DBLS", "NGOAITRU_TUNGAY", "QT_BENHLY", "LAN_SINH", "MATINH_CU_TRU", 
-        "MA_THE_TAM", "NGAY_SINH_CON", "SO_CCCD_NND", "SO_CCCD", "HO_TEN", "MA_THE", "MA_DICH_VU",
+        "MA_THE_TAM", "NGAY_SINH_CON", "SO_CCCD_NND", "SO_CCCD", "HO_TEN", "MA_THE", "MA_THE_BHYT", "MA_DICH_VU",
+        "MA_MAY", "MÃ MÁY", "MA_DOITUONG_KCB",
         "XML1", "XML2", "XML3", "XML4", "XML5", "XML7", "XML8", "XML9", "XML11", "XML13"
     ]
 
