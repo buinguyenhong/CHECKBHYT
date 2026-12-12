@@ -166,11 +166,27 @@ def deduplicate_database_records(db: Session):
         
         deleted_count = 0
         modified_count = 0
+        service_detail_fields = (
+            "ma_dich_vu", "ten_dich_vu", "ngay_yl", "ngay_th_yl",
+            "ngay_kq", "nguoi_thuc_hien", "khoa_thuc_hien", "ma_may",
+        )
         for key, rec_list in grouped.items():
             if len(rec_list) > 1:
-                # Sắp xếp ưu tiên: PENDING trước, rồi đến ngày cập nhật mới nhất
-                rec_list.sort(key=lambda r: (1 if r.status == "PENDING" else 0, r.updated_at or datetime.datetime.min), reverse=True)
-                
+                # Sắp xếp ưu tiên: đã có tra cứu MA_MAY -> PENDING -> ngày cập nhật mới nhất
+                rec_list.sort(
+                    key=lambda r: (
+                        1 if (
+                            getattr(r, "ten_dich_vu", "")
+                            or getattr(r, "khoa_thuc_hien", "")
+                            or getattr(r, "nguoi_thuc_hien", "")
+                            or getattr(r, "ma_may", "")
+                        ) else 0,
+                        1 if r.status == "PENDING" else 0,
+                        r.updated_at or datetime.datetime.min,
+                    ),
+                    reverse=True,
+                )
+
                 keep_rec = rec_list[0]
                 for dup_rec in rec_list[1:]:
                     if dup_rec.note:
@@ -178,15 +194,18 @@ def deduplicate_database_records(db: Session):
                             keep_rec.note = dup_rec.note
                         elif dup_rec.note not in keep_rec.note:
                             keep_rec.note = f"{keep_rec.note} | {dup_rec.note}".strip(" | ")
+                    for sf in service_detail_fields:
+                        if not getattr(keep_rec, sf, "") and getattr(dup_rec, sf, ""):
+                            setattr(keep_rec, sf, getattr(dup_rec, sf))
                     db.delete(dup_rec)
                     deleted_count += 1
             else:
                 keep_rec = rec_list[0]
-                
-            # Chuẩn hóa thông tin bản ghi được giữ lại
+
+            # Chuẩn hóa thông tin bản ghi được giữ lại (kể cả chuẩn hóa _CC -> /CC)
             normalized_maloi = key[1]
             normalized_motaloi = clean_error_desc(keep_rec.motaloi or "")
-            normalized_ma_lk = keep_rec.ma_lk.upper()
+            normalized_ma_lk = key[0]
             
             if keep_rec.maloi != normalized_maloi or keep_rec.motaloi != normalized_motaloi or keep_rec.ma_lk != normalized_ma_lk:
                 keep_rec.maloi = normalized_maloi

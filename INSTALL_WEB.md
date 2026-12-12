@@ -77,8 +77,9 @@ Khoi dong may chu uvicorn...
     *   Đăng nhập bằng tài khoản Quản trị mặc định: `admin` / `adminBHYT2026`.
 2.  **Cấu hình kết nối SQL Server HIS**:
     *   Vào **Tab 1: Đồng bộ & Đối soát**.
-    *   Nhập đầy đủ thông tin kết nối SQL Server (IP, Database, Driver, Tài khoản sa).
+    *   Nhập đầy đủ thông tin kết nối SQL Server (IP, Database, Driver, Tài khoản sa — đồng thời phục vụ truy vấn Read-Only `XML3_CV130` cho tính năng tự động tra cứu `MA_MAY`, hỗ trợ cả khóa `_CC` và `/CC`).
     *   Bấm **"Lưu cấu hình"**, sau đó bấm **"Test kết nối SQL Server"** để xác nhận thông suốt.
+    *   Tại **Tab 3 (Danh sách dữ liệu lỗi)**, IT có thể tích chọn các ca đã xử lý xong (hoặc Check All theo bộ lọc) và bấm **"Lấy Script Reset ca lỗi"** (`POST /api/records/admin/loi/reset-sql`) để sinh script SQL reset cờ xuất XML copy chạy trên SSMS mà không làm thay đổi dữ liệu đang lưu trên hệ thống.
 3.  **Tạo tài khoản cho các Khoa Lâm Sàng**:
     *   Vào **Tab 4: Quản lý Khoa Phòng**.
     *   Nhập thông tin đăng nhập cho khoa (ví dụ: user `khoasan` / pass `123456`, map đúng tên khoa điều trị là `Sản` hoặc `Khoa Sản` tương ứng trên HIS).
@@ -130,6 +131,6 @@ Ngoài cách dòng lệnh ở trên, hệ thống tích hợp sẵn công cụ G
 python LaunchWebBHYT.py
 ```
 * **Tab 1: Thiết lập & Cài đặt môi trường:** Nhấn "Kích hoạt cài đặt thư viện & Chromium RPA" để tự động cài `requirements.txt` và Playwright Chromium vào môi trường ảo `.venv`.
-* **Tab 2: Vận hành Hệ thống:** Khởi chạy máy chủ LAN WebApp chạy ngầm trong Windows, giám sát trạng thái máy chủ (ONLINE / STOPPED), kiểm tra IP LAN và mở trực tiếp trang quản trị.
+* **Tab 2: Vận hành Hệ thống:** Khởi chạy máy chủ LAN WebApp chạy ngầm trong Windows, giám sát trạng thái máy chủ (ONLINE / STOPPED), kiểm tra IP LAN và mở trực tiếp trang quản trị (bao gồm `/portal-automation` với Luồng B/C tự động xác thực `PK\x03\x04`, vượt phân trang >10 trang và cảnh báo `partial` nếu có gói lỗi).
 * **Tab 3: Tự động khởi động (Auto-start):** Đăng ký tự động chạy cùng Windows Task Scheduler chỉ với 1 click chuột mà không cần cấu hình file batch thủ công.
 

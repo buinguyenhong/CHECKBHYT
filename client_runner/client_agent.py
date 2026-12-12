@@ -1,17 +1,14 @@
 import sys
 import os
-import re
 import time
-import glob
 import json
 import datetime
 import requests
 import threading
 import urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-import pandas as pd
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import messagebox
 
 # Cấu hình UTF-8 cho Windows console
 if hasattr(sys.stdout, 'reconfigure'):
@@ -30,30 +27,20 @@ WEB_APP_DIR = os.path.abspath(os.path.join(BASE_DIR, "..", "web_app"))
 if os.path.exists(os.path.join(WEB_APP_DIR, "services", "portal_automation.py")):
     if WEB_APP_DIR not in sys.path:
         sys.path.insert(0, WEB_APP_DIR)
-    from services.portal_automation import (
-        launch_native_browser as _shared_launch_native_browser,
-        read_excel_preserving_ma_lk_safe,
-        write_df_preserving_text_excel_safe,
-        find_listbh_key_col_safe,
-        normalize_ma_lk_cc,
-    )
+    from services.portal_automation import PortalAutomationService, CaptchaManager
 else:
     if BASE_DIR not in sys.path:
         sys.path.insert(0, BASE_DIR)
-    from portal_automation import (
-        launch_native_browser as _shared_launch_native_browser,
-        read_excel_preserving_ma_lk_safe,
-        write_df_preserving_text_excel_safe,
-        find_listbh_key_col_safe,
-        normalize_ma_lk_cc,
-    )
+    from portal_automation import PortalAutomationService, CaptchaManager
 
 CONFIG_FILE = os.path.join(BASE_DIR, "client_config.json")
 SESSION_DIR = os.path.join(BASE_DIR, "browser_session")
 TEMP_DIR = os.path.join(BASE_DIR, "downloaded_temp")
+TEMP_ERROR_DIR = os.path.join(TEMP_DIR, "temp_errors")
 
 os.makedirs(SESSION_DIR, exist_ok=True)
 os.makedirs(TEMP_DIR, exist_ok=True)
+os.makedirs(TEMP_ERROR_DIR, exist_ok=True)
 
 SESSION_FILE = os.path.join(SESSION_DIR, "portal_storage_state.json")
 
@@ -181,16 +168,24 @@ class ClientAgentHTTPHandler(BaseHTTPRequestHandler):
             to_d = body.get("to_date", "").strip()
             srv = body.get("server_url", "").strip()
             thang = body.get("thang", None)
+            nam = body.get("nam", None)
             tai_chua_de_nghi = bool(body.get("taiChuaDeNghi", False) or body.get("tai_chua_de_nghi", False))
+            from_stt = body.get("fromSTT", body.get("from_stt", None))
+            to_stt = body.get("toSTT", body.get("to_stt", None))
+            filter_col5 = body.get("filterCol5", body.get("filter_col5", "1"))
 
             if path == '/api/run-flow-b':
-                ACTIVE_CLIENT_GUI.trigger_flow_from_web('B', from_d, to_d, srv, thang=thang, tai_chua_de_nghi=tai_chua_de_nghi)
+                ACTIVE_CLIENT_GUI.trigger_flow_from_web(
+                    'B', from_d, to_d, srv, thang=thang, nam=nam, tai_chua_de_nghi=tai_chua_de_nghi
+                )
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json; charset=utf-8')
                 self.end_headers()
                 self.wfile.write(json.dumps({"status": "started", "flow": "B", "message": "Đã khởi chạy Luồng B trên máy trạm!"}, ensure_ascii=False).encode('utf-8'))
             else:
-                ACTIVE_CLIENT_GUI.trigger_flow_from_web('C', from_d, to_d, srv)
+                ACTIVE_CLIENT_GUI.trigger_flow_from_web(
+                    'C', from_d, to_d, srv, from_stt=from_stt, to_stt=to_stt, filter_col5=filter_col5
+                )
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json; charset=utf-8')
                 self.end_headers()
@@ -238,6 +233,17 @@ class ClientRPAGui:
         self.portal_url = tk.StringVar(value="https://gdbhyt.baohiemxahoi.gov.vn/")
         self.b_thang = tk.StringVar(value=str(datetime.date.today().month))
         self.b_tai_chua_de_nghi = tk.BooleanVar(value=False)
+        self.c_from_stt = tk.StringVar(value="1")
+        self.c_to_stt = tk.StringVar(value="100")
+
+        self._log_lock = threading.Lock()
+        self.rpa_service = PortalAutomationService(
+            session_file=SESSION_FILE,
+            upload_dir=TEMP_DIR,
+            temp_error_dir=TEMP_ERROR_DIR,
+            captcha_manager=CaptchaManager(),
+            default_log_func=self.log,
+        )
 
         self.load_config()
         self.create_widgets()
@@ -258,7 +264,19 @@ class ClientRPAGui:
         t = threading.Thread(target=run_server, daemon=True)
         t.start()
 
-    def trigger_flow_from_web(self, flow_type: str, from_d: str, to_d: str, server_url: str, thang=None, tai_chua_de_nghi=False):
+    def trigger_flow_from_web(
+        self,
+        flow_type: str,
+        from_d: str,
+        to_d: str,
+        server_url: str,
+        thang=None,
+        nam=None,
+        tai_chua_de_nghi=False,
+        from_stt=None,
+        to_stt=None,
+        filter_col5="1",
+    ):
         """WebApp kích hoạt chạy Luồng B hoặc C từ xa trên máy trạm này"""
         if from_d:
             self.root.after(0, lambda: self.from_date.set(from_d))
@@ -266,6 +284,10 @@ class ClientRPAGui:
             self.root.after(0, lambda: self.to_date.set(to_d))
         if server_url:
             self.root.after(0, lambda: self.server_url.set(server_url))
+        if from_stt is not None:
+            self.root.after(0, lambda: self.c_from_stt.set(str(from_stt)))
+        if to_stt is not None:
+            self.root.after(0, lambda: self.c_to_stt.set(str(to_stt)))
 
         self.save_config()
         self.root.after(0, lambda: self.btn_flow_b.configure(state=tk.DISABLED))
@@ -280,9 +302,17 @@ class ClientRPAGui:
         }
 
         if flow_type == 'B':
-            threading.Thread(target=self._run_flow_b_worker, kwargs={"is_from_web": True, "thang": thang, "tai_chua_de_nghi": tai_chua_de_nghi}, daemon=True).start()
+            threading.Thread(
+                target=self._run_flow_b_worker,
+                kwargs={"is_from_web": True, "thang": thang, "nam": nam, "tai_chua_de_nghi": tai_chua_de_nghi},
+                daemon=True,
+            ).start()
         else:
-            threading.Thread(target=self._run_flow_c_worker, kwargs={"is_from_web": True}, daemon=True).start()
+            threading.Thread(
+                target=self._run_flow_c_worker,
+                kwargs={"is_from_web": True, "from_stt": from_stt, "to_stt": to_stt, "filter_col5": filter_col5},
+                daemon=True,
+            ).start()
 
     def load_config(self):
         if os.path.exists(CONFIG_FILE):
@@ -327,12 +357,30 @@ class ClientRPAGui:
 
     def log(self, text):
         ts = datetime.datetime.now().strftime("%H:%M:%S")
-        line = f"[{ts}] {text}\n"
-        self.txt_log.configure(state=tk.NORMAL)
-        self.txt_log.insert(tk.END, line)
-        self.txt_log.see(tk.END)
-        self.txt_log.configure(state=tk.DISABLED)
-        self.root.update_idletasks()
+        entry = f"[{ts}] {text}"
+        with self._log_lock:
+            self.recent_logs.append(entry)
+            if len(self.recent_logs) > 500:
+                self.recent_logs.pop(0)
+
+        def _append_ui():
+            try:
+                if hasattr(self, "txt_log"):
+                    self.txt_log.configure(state=tk.NORMAL)
+                    self.txt_log.insert(tk.END, entry + "\n")
+                    self.txt_log.see(tk.END)
+                    self.txt_log.configure(state=tk.DISABLED)
+            except Exception:
+                pass
+
+        try:
+            if threading.current_thread() is threading.main_thread():
+                _append_ui()
+                self.root.update_idletasks()
+            else:
+                self.root.after(0, _append_ui)
+        except Exception:
+            pass
 
     def create_widgets(self):
         # Header
@@ -378,6 +426,13 @@ class ClientRPAGui:
 
         chk_chua = tk.Checkbutton(date_frame, text="Tải gộp Chưa đề nghị", variable=self.b_tai_chua_de_nghi, font=("Segoe UI", 8, "bold"), bg=self.card_bg, fg="#cbd5e1", selectcolor="#0f172a", activebackground=self.card_bg, activeforeground="#ffffff")
         chk_chua.pack(side=tk.LEFT)
+
+        stt_frame = tk.Frame(card2, bg=self.card_bg)
+        stt_frame.pack(fill=tk.X, pady=(6, 0))
+        tk.Label(stt_frame, text="Luồng C - Từ STT:", font=("Segoe UI", 8), bg=self.card_bg, fg=self.text_sec).pack(side=tk.LEFT)
+        tk.Entry(stt_frame, textvariable=self.c_from_stt, font=("Segoe UI", 9), bg="#0f172a", fg=self.text_main, insertbackground=self.text_main, bd=1, relief=tk.SOLID, width=6, justify="center").pack(side=tk.LEFT, padx=(5, 10), ipady=2)
+        tk.Label(stt_frame, text="Đến STT:", font=("Segoe UI", 8), bg=self.card_bg, fg=self.text_sec).pack(side=tk.LEFT)
+        tk.Entry(stt_frame, textvariable=self.c_to_stt, font=("Segoe UI", 9), bg="#0f172a", fg=self.text_main, insertbackground=self.text_main, bd=1, relief=tk.SOLID, width=6, justify="center").pack(side=tk.LEFT, padx=(5, 0), ipady=2)
 
         # Card 3: Action Buttons
         card3 = tk.Frame(self.root, bg=self.card_bg, padx=15, pady=12)
@@ -455,221 +510,15 @@ class ClientRPAGui:
             self.log(f"Lỗi kết nối máy chủ: {e}")
             messagebox.showwarning("Lỗi kết nối", f"Không thể kết nối tới {srv}. Vui lòng kiểm tra địa chỉ IP Server.")
 
-    def _launch_native_browser(self, p):
-        """Khởi chạy Google Chrome hoặc Microsoft Edge native trên Windows qua lõi dùng chung."""
-        browser = _shared_launch_native_browser(p, headless=False)
-        self.log("Đã mở trình duyệt Chrome/Edge thành công ✅")
-        return browser
-
-    def _extract_records_from_grid(self, page):
-        """Quét danh sách maGD và STT trên bảng hiện tại."""
-        try:
-            return page.evaluate("""() => {
-                const records = [];
-                const dataRows = Array.from(document.querySelectorAll('.dxgvDataRow_EIS, tr[id*="DXDataRow"], tr.dxgvDataRow, #gvDSKetQuaGuiHoso tr'));
-                for (let i = 0; i < dataRows.length; i++) {
-                    const row = dataRows[i];
-                    const rowText = (row.innerText || row.textContent || '');
-                    const match = rowText.match(/HSKCB[0-9A-Za-z_]+/);
-                    if (match) {
-                        const maGD = match[0];
-                        let stt = 0;
-                        if (row.cells && row.cells.length > 0) {
-                            const parsed = parseInt((row.cells[0].innerText || '').trim(), 10);
-                            if (!isNaN(parsed) && parsed > 0) stt = parsed;
-                        }
-                        if (!stt) stt = records.length + 1;
-                        if (!records.some(r => r.maGD === maGD)) records.push({ stt, maGD });
-                    }
-                }
-                return records;
-            }""")
-        except Exception:
-            return []
-
-    def _download_direct_record(self, page, ma_gd, stt, save_dir, max_retries=3):
-        """Tải file trực tiếp qua endpoint ExportExcelKPG_New?maGd={maGD}."""
-        portal_base = self.portal_url.get().strip().rstrip('/') if hasattr(self, 'portal_url') else "https://gdbhyt.baohiemxahoi.gov.vn"
-        download_url = f"{portal_base}/DanhSachKetQuaGuiHoSoQD130/ExportExcelKPG_New?maGd={ma_gd}"
-        file_name = f"STT_{str(stt).zfill(4)}_{ma_gd}.xlsx"
-        file_path = os.path.join(save_dir, file_name)
-
-        if os.path.exists(file_path) and os.path.getsize(file_path) > 1024:
-            self.log(f"✅ [STT {stt}] Đã có sẵn file: {file_name}, bỏ qua tải lại.")
-            return file_path
-
-        for attempt in range(1, max_retries + 1):
-            try:
-                self.log(f"⚡ [STT {stt}] Đang tải hồ sơ {ma_gd} (Lần {attempt})...")
-                response = page.request.get(download_url, timeout=60000)
-                if not response.ok:
-                    raise Exception(f"HTTP Status {response.status}: {response.status_text}")
-                body = response.body()
-                if not body or len(body) < 500:
-                    raise Exception(f"Dữ liệu tải về quá nhỏ ({len(body) if body else 0} bytes)")
-                with open(file_path, "wb") as f:
-                    f.write(body)
-                kb_size = round(len(body) / 1024, 1)
-                self.log(f"✅ [STT {stt}] Tải thành công ({kb_size} KB) -> {file_name}")
-                return file_path
-            except Exception as err:
-                self.log(f"⚠️ [STT {stt}] Lỗi tải lần {attempt}: {err}")
-                if attempt < max_retries:
-                    time.sleep(2.0 * attempt)
-                else:
-                    self.log(f"❌ [STT {stt}] Thất bại sau {max_retries} lần thử: {ma_gd}")
-                    return None
-
-    def _ensure_login(self, page):
-        self.log("Đang mở Cổng Giám định BHYT...")
-        page.goto(self.portal_url.get().strip(), timeout=60000)
-        page.wait_for_load_state("domcontentloaded")
-
-        try:
-            current_url = page.url.lower()
-            if "login" not in current_url and ("home" in current_url or "gdbhyt" in current_url):
-                is_logged_in = page.locator("#HeaderMenu").is_visible(timeout=3000) or \
-                               page.get_by_text("Hồ sơ đề nghị thanh toán").is_visible(timeout=3000) or \
-                               page.get_by_text("Hồ sơ XML").is_visible(timeout=3000)
-                if is_logged_in:
-                    self.log("Phiên đăng nhập cũ vẫn còn hiệu lực (Session Valid) ✅")
-                    return
-        except Exception:
-            pass
-
-        self.log("Đang tự động điền Mã CSKCB, Tên đăng nhập và Mật khẩu...")
-        try:
-            if page.get_by_role("textbox", name="Mã cơ sở KCB").is_visible(timeout=5000):
-                page.get_by_role("textbox", name="Mã cơ sở KCB").fill(self.portal_cskcb.get().strip())
-            if page.get_by_role("textbox", name="Tên đăng nhập").is_visible(timeout=5000):
-                page.get_by_role("textbox", name="Tên đăng nhập").fill(self.portal_user.get().strip())
-            if page.get_by_role("textbox", name="Mật khẩu").is_visible(timeout=5000):
-                page.get_by_role("textbox", name="Mật khẩu").fill(self.portal_pass.get().strip())
-
-            if page.get_by_role("textbox", name="Gõ mã hiển thị").is_visible(timeout=5000):
-                page.get_by_role("textbox", name="Gõ mã hiển thị").click()
-                self.log(">> VUI LÒNG NHÌN MÃ CAPTCHA TRÊN MÀN HÌNH, GÕ VÀO VÀ BẤM ĐĂNG NHẬP (Chờ tối đa 120s)...")
-
-            login_ok = False
-            start_wait = time.time()
-            last_log_t = start_wait
-
-            while time.time() - start_wait < 180:
-                try:
-                    has_logout = page.locator("a:has-text('Đăng xuất'), a:has-text('Thoát'), #btnLogout").is_visible()
-                    has_menu = page.locator("#HeaderMenu").is_visible() or page.get_by_text("Hồ sơ đề nghị thanh toán").is_visible()
-                    has_login_btn = page.locator("input[value='Đăng nhập'], #btnLogin, #btnDangNhap").is_visible()
-                    has_pass_inp = page.locator("input[type='password']").is_visible()
-
-                    if (has_logout or has_menu) and not has_login_btn and not has_pass_inp:
-                        login_ok = True
-                        break
-                except Exception:
-                    pass
-
-                now = time.time()
-                if now - last_log_t >= 10:
-                    elapsed = int(now - start_wait)
-                    remaining = max(0, 180 - elapsed)
-                    self.log(f"⏳ Đang chờ bạn nhập Captcha và bấm Đăng nhập... (Đã chờ {elapsed}s / còn lại {remaining}s)")
-                    last_log_t = now
-
-                time.sleep(1)
-
-            if not login_ok:
-                raise Exception("Quá thời gian 180 giây chờ nhập Captcha hoặc chưa hoàn tất đăng nhập.")
-
-            self.log("Đăng nhập thành công! Đang lưu phiên làm việc...")
-            try:
-                page.context.storage_state(path=SESSION_FILE)
-            except Exception:
-                pass
-        except Exception as e:
-            raise Exception(f"Lỗi đăng nhập Cổng: {e}")
-
-    def _wait_devexpress_callback(self, page, control_name: str = "gvDSKetQuaGuiHoso", timeout_sec: int = 45):
-        """
-        Sử dụng trực tiếp DevExpress Client-Side API và InCallback() / EndCallback
-        để đợi máy chủ Cổng BHYT hoàn tất nạp dữ liệu tức thì và chuẩn xác.
-        """
-        try:
-            page.evaluate("""({ctrlName, timeoutMs}) => {
-                return new Promise((resolve) => {
-                    try {
-                        const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
-                        const ctrl = cc ? cc.GetByName(ctrlName) : (window[ctrlName] || null);
-                        
-                        if (!ctrl) {
-                            const ld = document.querySelector(`#${ctrlName}_LD, .dxgvLoadingDiv_EIS, .dxgvLoadingPanel_EIS, .dxgvLoadingDiv`);
-                            if (!ld || ld.offsetParent === null) return resolve({status: 'no_control_idle'});
-                        }
-
-                        if (ctrl && typeof ctrl.InCallback === 'function' && !ctrl.InCallback()) {
-                            const ld = document.querySelector(`#${ctrlName}_LD, .dxgvLoadingDiv_EIS, .dxgvLoadingPanel_EIS, .dxgvLoadingDiv`);
-                            if (!ld || ld.offsetParent === null) return resolve({status: 'already_idle'});
-                        }
-                        
-                        let resolved = false;
-                        const timer = setTimeout(() => {
-                            if (!resolved) {
-                                resolved = true;
-                                resolve({status: 'timeout'});
-                            }
-                        }, timeoutMs);
-
-                        const onEnd = (s, e) => {
-                            if (!resolved) {
-                                resolved = true;
-                                clearTimeout(timer);
-                                try {
-                                    if (ctrl && ctrl.EndCallback && typeof ctrl.EndCallback.RemoveHandler === 'function') {
-                                        ctrl.EndCallback.RemoveHandler(onEnd);
-                                    }
-                                } catch(err) {}
-                                resolve({status: 'end_callback_success'});
-                            }
-                        };
-
-                        if (ctrl && ctrl.EndCallback && typeof ctrl.EndCallback.AddHandler === 'function') {
-                            ctrl.EndCallback.AddHandler(onEnd);
-                        } else {
-                            const interval = setInterval(() => {
-                                const isBusy = (ctrl && typeof ctrl.InCallback === 'function' && ctrl.InCallback()) ||
-                                               Boolean(document.querySelector(`#${ctrlName}_LD, .dxgvLoadingDiv_EIS, .dxgvLoadingPanel_EIS`));
-                                if (!isBusy) {
-                                    clearInterval(interval);
-                                    if (!resolved) {
-                                        resolved = true;
-                                        clearTimeout(timer);
-                                        resolve({status: 'polled_idle'});
-                                    }
-                                }
-                            }, 200);
-                        }
-                    } catch(e) {
-                        resolve({status: 'error', error: e.toString()});
-                    }
-                });
-            }""", {"ctrlName": control_name, "timeoutMs": timeout_sec * 1000})
-        except Exception:
-            pass
-
-    def _wait_portal_idle(self, page, timeout=45000):
-        try:
-            time.sleep(0.3)
-            for sel in [".dxgvLoadingDiv", ".dxgvLoadingDiv_EIS", ".dxgvLoadingPanel_EIS", "#gvDSKetQuaGuiHoso_LD", ".dxp-loadingPanel"]:
-                try:
-                    loaders = page.locator(sel)
-                    if loaders.count() > 0:
-                        loaders.first.wait_for(state="hidden", timeout=timeout)
-                except Exception:
-                    pass
-            time.sleep(0.5)
-        except Exception:
-            pass
+    def _sync_rpa_config(self):
+        self.rpa_service.update_config(
+            base_url=self.portal_url.get().strip(),
+            ma_cskcb=self.portal_cskcb.get().strip(),
+            username=self.portal_user.get().strip(),
+            password=self.portal_pass.get().strip(),
+        )
 
     def start_flow_b(self):
-        import threading
         self.save_config()
         self.btn_flow_b.configure(state=tk.DISABLED)
         self.btn_flow_c.configure(state=tk.DISABLED)
@@ -685,561 +534,158 @@ class ClientRPAGui:
             daemon=True
         ).start()
 
-    def _run_flow_b_worker(self, is_from_web: bool = False, thang=None, tai_chua_de_nghi: bool = False):
-        from playwright.sync_api import sync_playwright
+    def _run_flow_b_worker(self, is_from_web: bool = False, thang=None, nam=None, tai_chua_de_nghi: bool = False):
         from_d = self.from_date.get().strip()
         to_d = self.to_date.get().strip()
         srv = self.server_url.get().strip().rstrip("/")
-
-        # Xác định tháng quyết toán hợp lệ (mặc định tháng hiện tại)
-        target_month = str(datetime.date.today().month)
-        if thang is not None and str(thang).strip():
-            try:
-                m_int = int(str(thang).strip())
-                if 1 <= m_int <= 12:
-                    target_month = str(m_int)
-            except Exception:
-                pass
-        else:
-            try:
-                m_gui = int(self.b_thang.get().strip())
-                if 1 <= m_gui <= 12:
-                    target_month = str(m_gui)
-            except Exception:
-                pass
+        clean_from = from_d.replace('-', '').replace('/', '')
+        clean_to = to_d.replace('-', '').replace('/', '')
+        use_thang = thang if (thang is not None and str(thang).strip()) else self.b_thang.get().strip()
 
         self.is_running = True
+        self._sync_rpa_config()
         self.last_status = {
             "status": "running",
             "flow": "B",
-            "message": f"Đang chạy Luồng B (Tháng {target_month}, Tải gộp Chưa ĐN: {tai_chua_de_nghi})...",
+            "message": f"Đang chạy Luồng B (Tháng {use_thang}, Tải gộp Chưa ĐN: {tai_chua_de_nghi})...",
             "error": None
         }
-        self.log(f"=== BẮT ĐẦU LUỒNG B (THÁNG {target_month} - TẢI GỘP CHƯA ĐN: {tai_chua_de_nghi}) ===")
+        self.log(f"=== BẮT ĐẦU LUỒNG B (THÁNG {use_thang} - TẢI GỘP CHƯA ĐN: {tai_chua_de_nghi}) ===")
 
         try:
-            with sync_playwright() as p:
-                storage_path = SESSION_FILE if os.path.exists(SESSION_FILE) else None
-                browser = self._launch_native_browser(p)
-                context = browser.new_context(storage_state=storage_path, viewport=None, accept_downloads=True)
-                page = context.new_page()
+            res = self.rpa_service.run_flow_b(
+                log_func=self.log,
+                client_token="",
+                thang=use_thang,
+                tai_chua_de_nghi=bool(tai_chua_de_nghi),
+                nam=nam,
+            )
+            if res.get("status") != "success":
+                msg = res.get("message", "Luồng B không hoàn tất.")
+                self.last_status = {"status": res.get("status", "error"), "flow": "B", "message": msg, "error": msg}
+                return
 
-                try:
-                    self._ensure_login(page)
-                    self._wait_portal_idle(page)
+            dest_final = res.get("file_path") or os.path.join(TEMP_DIR, "listbh.xlsx")
+            row_count = res.get("rows", 0)
+            target_month = res.get("month", use_thang)
 
-                    # 1. Điều hướng trực tiếp vào Danh sách hồ sơ KCB
-                    self.log("Đang điều hướng đến: Danh sách đề nghị thanh toán (/DanhSachHSKCB/Index)...")
-                    target_url_b = f"{self.portal_url.get().strip().rstrip('/')}/DanhSachHSKCB/Index" if hasattr(self, 'portal_url') else "https://gdbhyt.baohiemxahoi.gov.vn/DanhSachHSKCB/Index"
-                    try:
-                        page.goto(target_url_b, timeout=45000)
-                        page.wait_for_load_state("domcontentloaded")
-                    except Exception: pass
+            if is_from_web and srv:
+                self.log(f"Đang gửi kết quả về WebApp Server ({clean_from} - {clean_to})...")
+                with open(dest_final, "rb") as f:
+                    resp = requests.post(
+                        f"{srv}/api/automation/v2/upload-and-reconcile",
+                        data={"flow": "B", "fromDate": clean_from, "toDate": clean_to},
+                        files={"file": ("listbh.xlsx", f, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+                        timeout=600,
+                    )
+                if resp.status_code != 200:
+                    raise Exception(f"Máy chủ trả về mã {resp.status_code}: {resp.text}")
+                self.log("Đã gửi listbh.xlsx và đối soát trên WebApp thành công ✅")
 
-                    # Chờ các control chính hoặc fallback menu
-                    try:
-                        page.wait_for_selector("#gvDanhSachHoSo, #bt_TimKiem, #btnExport, #cb_TrangThaiTT", timeout=20000)
-                    except Exception:
-                        try:
-                            top_menu = page.locator("#HeaderMenu").get_by_text("Hồ sơ đề nghị thanh toán", exact=True)
-                            if top_menu.is_visible(timeout=3000): top_menu.click()
-                            time.sleep(0.5)
-                            xml_menu = page.locator("#HeaderMenu_DXME2_ div, #HeaderMenu div, .dxm-item").filter(has_text="Hồ sơ XML").first
-                            if xml_menu.is_visible(timeout=3000): xml_menu.click(force=True)
-                            time.sleep(0.5)
-                            page.locator("a, span, .dxm-item").filter(has_text=re.compile(r"Danh sách", re.IGNORECASE)).first.click(force=True)
-                            page.wait_for_load_state("domcontentloaded")
-                        except Exception: pass
-
-                    self._wait_portal_idle(page)
-
-                    # 2. Chọn Kỳ quyết toán là 'Tháng' và chọn đúng Tháng target_month
-                    self.log(f"Đang chọn Kỳ quyết toán 'Tháng' và Tháng {target_month}...")
-                    month_set = False
-                    try:
-                        month_set = page.evaluate("""(mStr) => {
-                            try {
-                                const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
-                                // 1. Kỳ quyết toán -> Tháng
-                                const cbTime = window.cbx_thoigian || (cc ? cc.GetByName('cbx_thoigian') : null);
-                                if (cbTime) {
-                                    const cnt = typeof cbTime.GetItemCount === 'function' ? cbTime.GetItemCount() : 0;
-                                    for (let i = 0; i < cnt; i++) {
-                                        const it = cbTime.GetItem(i);
-                                        if (it && it.text && it.text.trim().toLowerCase().includes('tháng')) {
-                                            cbTime.SetSelectedIndex(i);
-                                            if (typeof cbTime.ProcessItemClick === 'function') cbTime.ProcessItemClick(i);
-                                            break;
-                                        }
-                                    }
-                                }
-                                // 2. Chọn Tháng -> mStr
-                                const cbM = window.cbx_thang || (cc ? cc.GetByName('cbx_thang') : null);
-                                if (cbM) {
-                                    const cnt = typeof cbM.GetItemCount === 'function' ? cbM.GetItemCount() : 0;
-                                    let matched = false;
-                                    for (let i = 0; i < cnt; i++) {
-                                        const it = cbM.GetItem(i);
-                                        if (it && (String(it.text).trim() === mStr || String(it.value).trim() === mStr)) {
-                                            cbM.SetSelectedIndex(i);
-                                            if (typeof cbM.ProcessItemClick === 'function') cbM.ProcessItemClick(i);
-                                            if (typeof cbM.HideDropDown === 'function') cbM.HideDropDown();
-                                            matched = true;
-                                            break;
-                                        }
-                                    }
-                                    if (!matched) {
-                                        cbM.SetText(mStr);
-                                        if (typeof cbM.SetValue === 'function') cbM.SetValue(mStr);
-                                        if (typeof cbM.HideDropDown === 'function') cbM.HideDropDown();
-                                    }
-                                    return true;
-                                }
-                            } catch(e) {}
-                            return false;
-                        }""", target_month)
-                    except Exception as me_err:
-                        self.log(f"Lỗi script chọn tháng: {me_err}")
-
-                    if not month_set:
-                        try:
-                            btn_m = page.locator("#cbx_thang_B-1, #cbx_thang_B-1Img").first
-                            if btn_m.is_visible(timeout=2000):
-                                btn_m.click(force=True)
-                                time.sleep(0.4)
-                                item_m = page.locator("#cbx_thang_DDD_L_LBT td, .dxeListBoxItem").filter(has_text=re.compile(rf"^{target_month}$")).first
-                                if item_m.is_visible(timeout=2000):
-                                    item_m.click(force=True)
-                        except Exception: pass
-
-                    self.log(f"Đã chọn kỳ quyết toán Tháng {target_month} ✅")
-                    self._wait_portal_idle(page)
-
-                    # Helper chọn trạng thái và tải Excel
-                    def select_status_and_download(status_text: str, save_dest: str) -> int:
-                        self.log(f"Đang chọn trạng thái: '{status_text}'...")
-                        status_selected = False
-                        try:
-                            status_selected = page.evaluate("""(st) => {
-                                try {
-                                    const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
-                                    const cb = window.cb_TrangThaiTT || (cc ? cc.GetByName('cb_TrangThaiTT') : null);
-                                    if (cb) {
-                                        const count = typeof cb.GetItemCount === 'function' ? cb.GetItemCount() : 0;
-                                        for (let i = 0; i < count; i++) {
-                                            const it = cb.GetItem(i);
-                                            if (it && it.text && it.text.trim().toLowerCase().includes(st.toLowerCase())) {
-                                                cb.SetSelectedIndex(i);
-                                                if (typeof cb.ProcessItemClick === 'function') cb.ProcessItemClick(i);
-                                                if (typeof cb.HideDropDown === 'function') cb.HideDropDown();
-                                                return true;
-                                            }
-                                        }
-                                        cb.SetText(st);
-                                        if (typeof cb.HideDropDown === 'function') cb.HideDropDown();
-                                        return true;
-                                    }
-                                } catch(err) {}
-                                return false;
-                            }""", status_text)
-                        except Exception: pass
-
-                        if not status_selected:
-                            try:
-                                btn_cb = page.locator("#cb_TrangThaiTT_B-1, #cb_TrangThaiTT_B-1Img, td[id*='cb_TrangThaiTT_B-1']").first
-                                if btn_cb.is_visible(timeout=2000):
-                                    btn_cb.click(force=True)
-                                    time.sleep(0.4)
-                                    item = page.locator("#cb_TrangThaiTT_DDD_L_LBT td, tr.dxeListBoxItemRow_EIS td, .dxeListBoxItem").filter(has_text=re.compile(re.escape(status_text), re.IGNORECASE)).first
-                                    if item.is_visible(timeout=2000):
-                                        item.click(force=True)
-                            except Exception: pass
-
-                        self._wait_portal_idle(page)
-
-                        # Bấm Tìm kiếm & Chờ nạp dữ liệu xong
-                        self.log(f"Bấm Tìm kiếm dữ liệu ('{status_text}')...")
-                        searched = False
-                        try:
-                            searched = page.evaluate("""() => {
-                                try {
-                                    const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
-                                    const btn = window.bt_TimKiem || (cc ? (cc.GetByName('bt_TimKiem') || cc.GetByName('btnTimKiem')) : null);
-                                    if (btn && typeof btn.DoClick === 'function') {
-                                        btn.DoClick();
-                                        return true;
-                                    }
-                                } catch(e) {}
-                                return false;
-                            }""")
-                        except Exception: pass
-
-                        if not searched:
-                            for s_sel in ["#bt_TimKiem_CD", "#bt_TimKiem_B", "#bt_TimKiem", "#btnTimKiem_CD", "#btnTimKiem", ".dxbButton:has-text('Tìm kiếm')"]:
-                                try:
-                                    s_el = page.locator(s_sel).first
-                                    if s_el.is_visible(timeout=1500):
-                                        s_el.click(force=True)
-                                        searched = True
-                                        break
-                                except Exception: pass
-
-                        self.log(f"Chờ máy chủ nạp dữ liệu '{status_text}'...")
-                        self._wait_portal_idle(page)
-
-                        # Xuất Excel
-                        self.log(f"Kích hoạt Xuất Excel ('{status_text}')...")
-                        page.evaluate("""() => {
-                            try {
-                                const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
-                                const btn = window.btnExport || (cc ? cc.GetByName('btnExport') : null);
-                                if (btn && typeof btn.DoClick === 'function') btn.DoClick();
-                            } catch(e) {}
-                        }""")
-                        time.sleep(1.2)
-
-                        self.log(f"Đang chờ xuất file '{status_text}'...")
-                        stop_hb = threading.Event()
-                        def hb_func():
-                            st_time = time.time()
-                            while not stop_hb.wait(10.0):
-                                el = int(time.time() - st_time)
-                                self.log(f"⏳ [Heartbeat] Đang tạo file '{status_text}'... ({el}s)")
-
-                        hb_t = threading.Thread(target=hb_func, daemon=True)
-                        hb_t.start()
-
-                        try:
-                            with page.expect_download(timeout=600000) as dl_info:
-                                clicked_excel = page.evaluate("""() => {
-                                    try {
-                                        const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
-                                        const btn = window.btnExportExcel || (cc ? cc.GetByName('btnExportExcel') : null);
-                                        if (btn && typeof btn.DoClick === 'function') {
-                                            btn.DoClick();
-                                            return true;
-                                        }
-                                    } catch(e) {}
-                                    return false;
-                                }""")
-                                if not clicked_excel:
-                                    btn_down = page.locator("#btnExportExcel_CD, #btnExportExcel, .dxbButton:has-text('Xuất excel'), [id*='btnExportExcel']").first
-                                    if btn_down.is_visible(timeout=5000):
-                                        btn_down.click(force=True)
-
-                            dl_obj = dl_info.value
-                            dl_obj.save_as(save_dest)
-                        finally:
-                            stop_hb.set()
-                            try: hb_t.join(timeout=1.0)
-                            except Exception: pass
-
-                        c_count = 0
-                        try:
-                            df_c = pd.read_excel(save_dest, dtype=str)
-                            c_count = len(df_c)
-                        except Exception: pass
-                        self.log(f"Tải thành công '{status_text}': {c_count} bản ghi ✅")
-                        return c_count
-
-                    dest_final = os.path.join(TEMP_DIR, "listbh.xlsx")
-
-                    if not tai_chua_de_nghi:
-                        # Chạy đơn: chỉ tải 'Đã đề nghị thanh toán'
-                        row_count = select_status_and_download("Đã đề nghị thanh toán", dest_final)
-                    else:
-                        # Chạy kép: tải cả 2 rồi gộp
-                        tmp_da = os.path.join(TEMP_DIR, "temp_listbh_da.xlsx")
-                        tmp_chua = os.path.join(TEMP_DIR, "temp_listbh_chua.xlsx")
-
-                        self.log("🔄 [1/2] Đang tải danh sách 'Đã đề nghị thanh toán'...")
-                        rows_da = select_status_and_download("Đã đề nghị thanh toán", tmp_da)
-
-                        self.log("🔄 [2/2] Đang tải danh sách 'Chưa đề nghị thanh toán'...")
-                        rows_chua = select_status_and_download("Chưa đề nghị thanh toán", tmp_chua)
-
-                        self.log(f"📂 Đang gộp 2 danh sách Excel ({rows_da} dòng đã đề nghị + {rows_chua} dòng chưa đề nghị)...")
-                        try:
-                            df_da = read_excel_preserving_ma_lk_safe(tmp_da)
-                        except Exception:
-                            df_da = pd.DataFrame()
-                        try:
-                            df_chua = read_excel_preserving_ma_lk_safe(tmp_chua)
-                        except Exception:
-                            df_chua = pd.DataFrame()
-
-                        df_merged = pd.concat([df_da, df_chua], ignore_index=True).dropna(how="all")
-                        key_col_m = find_listbh_key_col_safe(df_merged)
-                        if key_col_m:
-                            df_merged["_dedup_lk"] = df_merged[key_col_m].apply(lambda x: normalize_ma_lk_cc(x).upper())
-                            df_merged = df_merged[df_merged["_dedup_lk"].str.len() > 0]
-                            df_merged = df_merged.drop_duplicates(subset=["_dedup_lk"], keep="first").drop(columns=["_dedup_lk"])
-                        row_count = len(df_merged)
-                        write_df_preserving_text_excel_safe(df_merged, dest_final)
-                        self.log(f"Gộp file hoàn tất -> {dest_final} ({row_count} dòng dữ liệu) ✅")
-
-                    context.storage_state(path=SESSION_FILE)
-
-                    if is_from_web:
-                        self.log("Đang gửi kết quả về WebApp Server...")
-                        try:
-                            with open(dest_final, "rb") as f:
-                                resp = requests.post(
-                                    f"{srv}/api/automation/v2/upload-and-reconcile",
-                                    data={"flow": "B"},
-                                    files={"file": ("listbh.xlsx", f, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
-                                    timeout=120
-                                )
-                                self.log(f"Kết quả gửi WebApp: {resp.status_code}")
-                        except Exception as ue:
-                            self.log(f"Lỗi gửi file lên server: {ue}")
-
-                    self.last_status = {
-                        "status": "success",
-                        "flow": "B",
-                        "message": f"Tải thành công {row_count} bản ghi danh sách đề nghị thanh toán Tháng {target_month}.",
-                        "error": None
-                    }
-                    self.log(f"=== HOÀN THÀNH LUỒNG B: {row_count} BẢN GHI (THÁNG {target_month}) ===")
-
-                except Exception as e:
-                    self.last_status = {"status": "error", "flow": "B", "message": str(e), "error": str(e)}
-                    self.log(f"LỖI LUỒNG B: {str(e)}")
-                finally:
-                    context.close()
-                    browser.close()
+            self.last_status = {
+                "status": "success",
+                "flow": "B",
+                "message": f"Tải thành công {row_count} bản ghi danh sách đề nghị thanh toán Tháng {target_month}.",
+                "error": None
+            }
+            self.log(f"=== HOÀN THÀNH LUỒNG B: {row_count} BẢN GHI (THÁNG {target_month}) ===")
 
         except Exception as e:
             self.last_status = {"status": "error", "flow": "B", "message": str(e), "error": str(e)}
-            self.log(f"LỖI KHỞI CHẠY TRÌNH DUYỆT B: {str(e)}")
+            self.log(f"LỖI LUỒNG B: {str(e)}")
+            if not is_from_web:
+                self.root.after(0, lambda err=str(e): messagebox.showerror("Lỗi Luồng B", err))
         finally:
             self.is_running = False
-            self.btn_flow_b.configure(state=tk.NORMAL)
-            self.btn_flow_c.configure(state=tk.NORMAL)
+            self.root.after(0, lambda: self.btn_flow_b.configure(state=tk.NORMAL))
+            self.root.after(0, lambda: self.btn_flow_c.configure(state=tk.NORMAL))
 
     def start_flow_c(self):
-        import threading
         self.save_config()
         self.btn_flow_b.configure(state=tk.DISABLED)
         self.btn_flow_c.configure(state=tk.DISABLED)
         self.is_running = True
         self.last_status = {"status": "running", "flow": "C", "message": "Đang khởi chạy Luồng C...", "error": None}
-        threading.Thread(target=self._run_flow_c_worker, kwargs={"is_from_web": False}, daemon=True).start()
+        threading.Thread(
+            target=self._run_flow_c_worker,
+            kwargs={"is_from_web": False},
+            daemon=True,
+        ).start()
 
-    def _run_flow_c_worker(self, is_from_web: bool = False):
-        from playwright.sync_api import sync_playwright
+    def _run_flow_c_worker(self, is_from_web: bool = False, from_stt=None, to_stt=None, filter_col5="1"):
         from_d = self.from_date.get().strip()
         to_d = self.to_date.get().strip()
         srv = self.server_url.get().strip().rstrip("/")
-
-        self.is_running = True
-        self.last_status = {"status": "running", "flow": "C", "message": "Đang chạy Luồng C (Tải danh sách lỗi chi tiết)...", "error": None}
-        self.log("=== BẮT ĐẦU LUỒNG C (TẢI DANH SÁCH LỖI CHI TIẾT) ===")
-
-        # Xóa file cũ
-        for old_f in glob.glob(os.path.join(TEMP_DIR, "*.*")):
-            try: os.remove(old_f)
-            except Exception: pass
+        clean_from = from_d.replace('-', '').replace('/', '')
+        clean_to = to_d.replace('-', '').replace('/', '')
 
         try:
-            with sync_playwright() as p:
-                storage_path = SESSION_FILE if os.path.exists(SESSION_FILE) else None
-                browser = self._launch_native_browser(p)
-                context = browser.new_context(storage_state=storage_path, viewport=None, accept_downloads=True)
-                page = context.new_page()
-                page.set_default_timeout(600000)
-                page.set_default_navigation_timeout(600000)
+            use_from_stt = int(from_stt if from_stt is not None else self.c_from_stt.get().strip() or 1)
+        except Exception:
+            use_from_stt = 1
+        try:
+            use_to_stt = int(to_stt if to_stt is not None else self.c_to_stt.get().strip() or 100)
+        except Exception:
+            use_to_stt = 100
+        use_filter_col5 = str(filter_col5 if filter_col5 is not None else "1").strip()
 
-                try:
-                    self._ensure_login(page)
-                    self._wait_portal_idle(page)
+        self.is_running = True
+        self._sync_rpa_config()
+        self.last_status = {"status": "running", "flow": "C", "message": "Đang chạy Luồng C (Tải danh sách lỗi chi tiết)...", "error": None}
+        self.log(f"=== BẮT ĐẦU LUỒNG C (STT {use_from_stt} -> {use_to_stt}) ===")
 
-                    # 1. Điều hướng QĐ 3176
-                    self.log("Đang điều hướng đến: Kết quả gửi hồ sơ XML (/DanhSachKetQuaGuiHoSoQD130/Index)...")
-                    portal_base = self.portal_url.get().strip().rstrip('/') if hasattr(self, 'portal_url') else "https://gdbhyt.baohiemxahoi.gov.vn"
-                    target_url_c = f"{portal_base}/DanhSachKetQuaGuiHoSoQD130/Index"
-                    try:
-                        page.goto(target_url_c, timeout=90000, wait_until="load")
-                    except Exception:
-                        pass
+        try:
+            res = self.rpa_service.run_flow_c(
+                from_stt=use_from_stt,
+                to_stt=use_to_stt,
+                filter_col5=use_filter_col5,
+                log_func=self.log,
+                client_token="",
+            )
+            flow_status = res.get("status", "success")
+            if flow_status == "stopped":
+                self.last_status = {"status": "stopped", "flow": "C", "message": res.get("message", "Đã dừng."), "error": None}
+                return
 
-                    page.wait_for_selector("#roundPanel, #gvDSKetQuaGuiHoso", timeout=90000)
-                    self._wait_portal_idle(page)
+            merged_file = res.get("file_path") or os.path.join(TEMP_DIR, "HoSoLoiChiTiet.xlsx")
+            failed_cnt = res.get("failed_count", 0)
 
-                    # 2. Đặt ngày = Today
-                    self.log("Thiết lập ngày 'Today'...")
-                    try:
-                        page.evaluate("""() => {
-                            const now = new Date();
-                            if (window.dt_TuNgay && typeof window.dt_TuNgay.SetValue === 'function') window.dt_TuNgay.SetValue(now);
-                            if (window.dt_DenNgay && typeof window.dt_DenNgay.SetValue === 'function') window.dt_DenNgay.SetValue(now);
-                        }""")
-                    except Exception: pass
-
-                    # 3. Bấm Tìm kiếm
-                    self.log("Bấm nút Tìm kiếm (chờ tối đa 10 phút)...")
-                    search_btn = page.locator("span").filter(has_text=re.compile(r"^Tìm kiếm$")).first
-                    if search_btn.is_visible(timeout=3000):
-                        search_btn.click(force=True)
-                    else:
-                        page.evaluate("if (window.btnTimKiem && typeof window.btnTimKiem.DoClick === 'function') window.btnTimKiem.DoClick();")
-
-                    time.sleep(1.0)
-                    self._wait_portal_idle(page)
-
-                    # 4. Lọc Cột 5 = 1 (Lỗi)
-                    self.log("Áp dụng bộ lọc Cột 5 = 1 (Lỗi)...")
-                    col5_inp = page.locator("#gvDSKetQuaGuiHoso_DXFREditorcol5_I")
-                    if col5_inp.is_visible(timeout=5000):
-                        col5_inp.click()
-                        col5_inp.fill("1")
-                        col5_inp.press("Enter")
-                    else:
-                        page.evaluate("if (window.gvDSKetQuaGuiHoso) window.gvDSKetQuaGuiHoso.AutoFilterByColumn(5, '1');")
-                    time.sleep(1.0)
-                    self._wait_portal_idle(page)
-
-                    # 5. Chọn Page size = 100
-                    try:
-                        page_size_inp = page.get_by_role("textbox", name="Page size:")
-                        if page_size_inp.is_visible(timeout=2000):
-                            page_size_inp.click()
-                            time.sleep(0.4)
-                            page.get_by_text("100", exact=True).first.click()
-                            time.sleep(1.0)
-                            self._wait_portal_idle(page)
-                    except Exception: pass
-
-                    # 6. Sắp xếp giảm dần theo Thời gian
-                    try:
-                        thoi_gian_hdr = page.get_by_role("cell", name="Thời gian", exact=True).or_(page.get_by_text("Thời gian", exact=True)).first
-                        if thoi_gian_hdr.is_visible(timeout=3000):
-                            thoi_gian_hdr.click(force=True)
-                            time.sleep(1.0)
-                            self._wait_portal_idle(page)
-                            thoi_gian_hdr.click(force=True)
-                            time.sleep(1.0)
-                            self._wait_portal_idle(page)
-                    except Exception: pass
-
-                    # 7. Quét dữ liệu và Direct URL download
-                    self.log("BẮT ĐẦU TẢI DANH SÁCH LỖI (DIRECT URL DOWNLOAD)...")
-                    downloaded_count = 0
-                    p_num = 1
-                    max_records_to_dl = 100
-
-                    while downloaded_count < max_records_to_dl:
-                        self.log(f"Quét dữ liệu Trang {p_num}...")
-                        self._wait_portal_idle(page)
-                        records = self._extract_records_from_grid(page)
-                        if not records:
-                            self.log("Không tìm thấy bản ghi lỗi nào trên trang này.")
-                            break
-
-                        self.log(f"Tìm thấy {len(records)} bản ghi lỗi trên trang {p_num}...")
-                        for rec in records:
-                            fp = self._download_direct_record(page, rec['maGD'], rec['stt'], TEMP_DIR)
-                            if fp: downloaded_count += 1
-                            time.sleep(0.2)
-                            if downloaded_count >= max_records_to_dl:
-                                break
-
-                        if downloaded_count >= max_records_to_dl:
-                            break
-
-                        p_num += 1
-                        pager = page.locator("#gvDSKetQuaGuiHoso_DXPagerBottom")
-                        next_btn = pager.get_by_text(str(p_num), exact=True)
-                        if next_btn.count() > 0:
-                            next_btn.first.click(force=True)
-                            time.sleep(1.0)
-                            self._wait_portal_idle(page)
-                        else:
-                            break
-
-                    self.log(f"Đã tải thành công tổng cộng {downloaded_count} gói hồ sơ lỗi.")
-                    context.storage_state(path=SESSION_FILE)
-
-                finally:
-                    context.close()
-                    browser.close()
-
-            # Gom file
-            merged_file = os.path.join(TEMP_DIR, "HoSoLoiChiTiet.xlsx")
-            files = [
-                f for f in glob.glob(os.path.join(TEMP_DIR, "*.xlsx"))
-                if not os.path.basename(f).startswith("~$")
-                and os.path.abspath(f) != os.path.abspath(merged_file)
-            ]
-            all_dfs = []
-            for f in files:
-                try:
-                    if os.path.getsize(f) > 0:
-                        df_item = read_excel_preserving_ma_lk_safe(f)
-                        if not df_item.empty:
-                            col_map = {}
-                            for c in df_item.columns:
-                                c_str = str(c).strip().upper()
-                                if "MA_LK" in c_str or "MÃ LIÊN KẾT" in c_str or "MÃ LK" in c_str:
-                                    col_map[c] = "MA_LK"
-                                elif "MALOI" in c_str or "MÃ LỖI" in c_str:
-                                    col_map[c] = "MALOI"
-                                elif "MOTALOI" in c_str or "MÔ TẢ" in c_str or "NỘI DUNG LỖI" in c_str or "CHI TIẾT LỖI" in c_str:
-                                    col_map[c] = "MOTALOI"
-                                elif "NGAY_RA" in c_str or "NGÀY RA" in c_str:
-                                    col_map[c] = "Ngày ra"
-                            df_item = df_item.rename(columns=col_map)
-                            all_dfs.append(df_item)
-                except Exception as ef:
-                    self.log(f"Lỗi đọc file con {os.path.basename(f)}: {ef}")
-
-            if all_dfs:
-                comb = pd.concat(all_dfs, ignore_index=True)
-                for col in comb.columns:
-                    if str(col).strip().lower() in {"ma_lk", "mã liên kết", "mã_lk", "ma lk", "so_seri"}:
-                        comb[col] = comb[col].map(normalize_ma_lk_cc)
-                ignore_dedup = {"STT", "TT", "MA_GD", "MÃ GD", "MAGD"}
-                subset_cols = [c for c in comb.columns if str(c).strip().upper() not in ignore_dedup]
-                if not subset_cols:
-                    subset_cols = list(comb.columns)
-                comb = comb.drop_duplicates(subset=subset_cols, keep="first").reset_index(drop=True)
-                write_df_preserving_text_excel_safe(comb, merged_file)
-                self.log(f"Tổng hợp thành công {len(comb)} dòng lỗi chi tiết vào {merged_file} ✅")
-            else:
-                self.log("Không có gói lỗi nào được tải về trong khoảng ngày này.")
-                pd.DataFrame(columns=["MA_LK", "MALOI", "MOTALOI", "Ngày ra", "Tên bệnh nhân", "Mã thẻ"]).to_excel(merged_file, index=False)
-
-            # Upload lên server & kích hoạt đối soát Luồng C
             self.log(f"Đang đẩy file {merged_file} lên máy chủ {srv} để đối soát...")
-            clean_from = from_d.replace('-', '').replace('/', '')
-            clean_to = to_d.replace('-', '').replace('/', '')
             with open(merged_file, "rb") as f:
                 r_sync = requests.post(
                     f"{srv}/api/automation/v2/upload-and-reconcile",
                     data={"flow": "C", "fromDate": clean_from, "toDate": clean_to},
                     files={"file": ("HoSoLoiChiTiet.xlsx", f, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
-                    timeout=180
+                    timeout=600,
                 )
 
             if r_sync.status_code == 200:
                 res_data = r_sync.json()
-                self.last_status = {"status": "success", "flow": "C", "message": res_data.get('message', 'Thành công'), "error": None}
-                self.log("=== ĐỐI SOÁT C HOÀN TẤT THÀNH CÔNG! ✅ ===")
-                self.log(f"Kết quả: {res_data.get('message', 'Thành công')}")
-                if not is_from_web:
-                    messagebox.showinfo("Thành công", f"Đã hoàn thành Đối soát C trên máy chủ!\n{res_data.get('message', '')}")
+                base_msg = res_data.get('message', 'Thành công')
+                if flow_status == "partial":
+                    warn_msg = f"CẢNH BÁO: Có {failed_cnt} gói lỗi tải thất bại! Đã đối soát phần còn lại: {base_msg}"
+                    self.last_status = {"status": "partial", "flow": "C", "message": warn_msg, "error": warn_msg}
+                    self.log(f"⚠️ {warn_msg}")
+                    if not is_from_web:
+                        self.root.after(0, lambda m=warn_msg: messagebox.showwarning("Cảnh báo Luồng C", m))
+                else:
+                    self.last_status = {"status": "success", "flow": "C", "message": base_msg, "error": None}
+                    self.log("=== ĐỐI SOÁT C HOÀN TẤT THÀNH CÔNG! ✅ ===")
+                    self.log(f"Kết quả: {base_msg}")
+                    if not is_from_web:
+                        self.root.after(0, lambda m=base_msg: messagebox.showinfo("Thành công", f"Đã hoàn thành Đối soát C trên máy chủ!\n{m}"))
             else:
                 err_text = r_sync.text
                 self.last_status = {"status": "error", "flow": "C", "message": f"Máy chủ trả về lỗi: {err_text}", "error": err_text}
                 self.log(f"Lỗi đối soát: {err_text}")
                 if not is_from_web:
-                    messagebox.showerror("Lỗi đối soát", f"Máy chủ trả về lỗi: {err_text}")
+                    self.root.after(0, lambda m=err_text: messagebox.showerror("Lỗi đối soát", f"Máy chủ trả về lỗi: {m}"))
 
         except Exception as e:
             self.last_status = {"status": "error", "flow": "C", "message": str(e), "error": str(e)}
             self.log(f"LỖI THỰC THI: {e}")
             if not is_from_web:
-                messagebox.showerror("Lỗi", f"Lỗi Luồng C: {e}")
+                self.root.after(0, lambda m=str(e): messagebox.showerror("Lỗi", f"Lỗi Luồng C: {m}"))
         finally:
             self.is_running = False
             self.root.after(0, lambda: self.btn_flow_b.configure(state=tk.NORMAL))

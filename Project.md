@@ -77,7 +77,7 @@ File quan trọng:
 - `web_app/services/his_service.py`: kết nối SQL HIS, cache, chuẩn hóa SQL, sinh reset SQL.
 - `web_app/services/excel_service.py`: đọc `listbh.xlsx`, `HoSoLoiChiTiet.xlsx`.
 - `web_app/services/compare_service.py`: logic đối soát và lưu trạng thái.
-- `web_app/services/ma_may_lookup_service.py`: dịch vụ tự động nhận diện lỗi `MA_MAY`, truy vấn Read-Only (`WITH (NOLOCK)`) bảng `XML3_CV130`, `XML1_CV130`, `NhanVien`, `DM_PhongBan` trên `eHospital_ThienHanh` (fallback sang CSDL XML nếu tách DB), khớp chính xác 2 tầng (STT / thứ tự xuất hiện `COUNTIFS`) và xuất Excel danh sách lỗi chuẩn 4 sheet (`Lỗi chung`, `Vi tính`, `Lỗi thầu thuốc`, `Tra cứu`).
+- `web_app/services/ma_may_lookup_service.py`: dịch vụ tự động nhận diện lỗi `MA_MAY`, truy vấn Read-Only (`WITH (NOLOCK)`) bảng `XML3_CV130`, `XML1_CV130`, `NhanVien`, `DM_PhongBan` trên `eHospital_ThienHanh` (fallback sang CSDL XML nếu tách DB; tự động mở rộng khóa cấp cứu `_CC` và `/CC` khi truy vấn `XML3_CV130` rồi chuẩn hóa về `/CC`), khớp chính xác 2 tầng (STT / thứ tự xuất hiện `COUNTIFS`), khử trùng lặp an toàn đầu ra (`deduplicate_loi_records`) theo `(MA_LK, MALOI, MOTALOI)` và xuất Excel danh sách lỗi chuẩn 4 sheet (`Lỗi chung`, `Vi tính`, `Lỗi thầu thuốc`, `Tra cứu`).
 - `web_app/services/portal_automation.py`: module Playwright RPA tự động hóa Cổng BHYT thế hệ mới (Native Chrome/Edge, Auto-OCR + Cầu nối Captcha phân luồng token về máy trạm, Monotonic Log SSE, nút Dừng luồng khẩn cấp, Luồng C Direct URL, Luồng B cả tháng timeout 1200s kèm Heartbeat).
 - `portal_downloader/`: bộ công cụ tải & gộp hồ sơ BHYT chạy trực tiếp tại chỗ trên máy đang thao tác (`downloader_server.py`, `Chay_Tool_Tai_BHYT.bat`, `templates/index.html`), hỗ trợ Auto-OCR và Popup xác thực Captcha trực tiếp, bật trình duyệt trước mặt người dùng và 1-click gửi file lên Máy chủ CHECKBHYT để đối soát CSDL.
 - `Chay_Tool_Tai_BHYT.bat`: tệp thực thi 1-click tại thư mục gốc khởi động nhanh công cụ tải dữ liệu BHYT cục bộ.
@@ -340,7 +340,7 @@ Lưu trữ tệp:
 - `uploaded_files/listbh.xlsx` (lưu nguyên bản 100% cấu trúc 22 cột gốc tải từ Cổng/Admin; `load_combined_listbh_for_range()` đọc trực tiếp từ `listbh.xlsx` và dọn sạch `listbh_YYYY_MM.xlsx` cũ nếu tồn tại).
 - `uploaded_files/HoSoLoiChiTiet.xlsx` (ghi atomic qua `*.tmp.xlsx`).
 
-Khi upload file lỗi, hệ thống còn cố gắng ghép ngay vào ngày đối soát gần nhất đang có trong SQLite và chuyển các record tương ứng sang nhóm `LOI`.
+Khi upload file lỗi (`POST /api/upload/loi`), hệ thống đọc và khử trùng theo từng cặp `(MA_LK, MALOI, MOTALOI)`, ghép thông tin lỗi vào các bản ghi chưa duyệt ở đợt đối soát gần nhất (chuyển `FAIL` sang `LOI` và bổ sung thêm dòng `LOI` mới nếu hồ sơ có nhiều lỗi mà không ghi đè mất các lỗi đã có), tự động chạy `deduplicate_database_records()` và tra cứu bổ sung `MA_MAY`.
 
 ### 8.4.1. Module Tự động hóa Cổng BHYT Bán tự động (Playwright RPA)
 
@@ -488,6 +488,13 @@ Mở khóa/trả khoa:
 - Nếu action `CLOSE`, record chuyển về `NORMAL` và sinh SQL đưa `BenhAn.TrangThai` về `DaThanhToan` để khóa lại sau khi khoa sửa.
 - Script này hiện áp dụng cho ca `Nội trú` theo `BenhAn.SoBenhAn`. Đây là script mở/khóa bệnh án, không phải script reset cờ xuất XML.
 
+Danh sách LỖI (`LOI`) — Sinh Script Reset cờ xuất XML chỉ đọc:
+
+- `POST /api/records/admin/loi/reset-sql` (`his_service.build_combined_reset_sql()`).
+- Trên giao diện Tab 3 (`Danh sách dữ liệu lỗi`), IT có thể tích checkbox theo ca (tích 1 dòng tự động chọn hết các dòng lỗi có cùng `MA_LK`) hoặc tích **Check All** (chọn toàn bộ các ca khớp bộ lọc hiện tại), sau đó bấm **`Lấy Script Reset ca lỗi`**.
+- Hệ thống tự động gom duy nhất theo `MA_LK`, chuẩn hóa `_CC` $\rightarrow$ `/CC`, phân tách rõ khối Ngoại trú (`TiepNhan`) và Nội trú (`BenhAn`) nếu chọn lẫn cả 2 loại ca, mở modal hiển thị SQL & tự copy vào clipboard.
+- Thao tác này **chỉ đọc tuyệt đối**: không đổi trạng thái `Record`, không ghi `RecordLog`, không ghi `ErrorHistoryArchive` và không chạy `UPDATE` lên HIS.
+
 Đánh dấu xử lý thủ công, chốt sổ & mở lại sổ tháng:
 
 - `POST /api/records/{record_id}/admin-resolve`
@@ -516,8 +523,8 @@ Hệ thống hỗ trợ các loại export Excel và Webhook tự động:
 
 - `GET /api/export/sql_list`: Xuất toàn bộ danh sách nạp từ HIS SQL ở ngày đối soát gần nhất.
 - `GET /api/export/fail`: Xuất danh sách ca FAIL chưa giải quyết (hỗ trợ các tham số `from_date`, `to_date` để lọc theo ngày ra viện và cờ `include_resolved` để quyết định có xuất ca đã duyệt hay không).
-- `GET /api/export/loi`: Xuất danh sách tất cả các ca lỗi (`LOI`) chưa giải quyết theo chuẩn **4 Sheet** (`Lỗi chung` điền giá trị trực tiếp 17 cột kèm sắp xếp theo `Ngày ra viện` $\rightarrow$ `MA_LK` $\rightarrow$ `Ngày y lệnh`; `Vi tính` tách lỗi lệch làm tròn tiền; `Lỗi thầu thuốc`; và `Tra cứu` chuẩn 11 cột khóa Text `@` cho `MA_LK`, `MA_BN`, `NGAY_YL`, `NGAY_TH_YL`, `NGAY_KQ`). Tự động bổ sung tra cứu Mã máy (`XML3_CV130`) trước khi xuất nếu còn thiếu.
-- `GET /api/export/dept/loi`: Khoa lâm sàng xuất danh sách lỗi chưa giải quyết theo tháng (bao gồm cả ca khoa là Khoa điều trị lẫn Khoa thực hiện, kèm cột `Tên dịch vụ`, `Ngày y lệnh`, `Ngày kết quả`, `Người thực hiện`, `Khoa thực hiện`).
+- `GET /api/export/loi`: Dọn trùng CSDL (`deduplicate_database_records()`), tự động bổ sung tra cứu Mã máy (`XML3_CV130`, hỗ trợ cả `_CC` và `/CC`) nếu còn thiếu, khử trùng lặp đầu ra qua `deduplicate_loi_records()` và xuất danh sách lỗi (`LOI`) chưa giải quyết theo chuẩn **4 Sheet** (`Lỗi chung` điền giá trị trực tiếp 17 cột kèm sắp xếp theo `Ngày ra viện` $\rightarrow$ `MA_LK` $\rightarrow$ `Ngày y lệnh`; `Vi tính` tách lỗi lệch làm tròn tiền; `Lỗi thầu thuốc`; và `Tra cứu` chuẩn 11 cột đã khử trùng, khóa Text `@` cho `MA_LK`, `MA_BN`, `NGAY_YL`, `NGAY_TH_YL`, `NGAY_KQ`).
+- `GET /api/export/dept/loi`: Khoa lâm sàng xuất danh sách lỗi chưa giải quyết theo tháng đã khử trùng qua `deduplicate_loi_records()` (bao gồm cả ca khoa là Khoa điều trị lẫn Khoa thực hiện, kèm cột `Tên dịch vụ`, `Ngày y lệnh`, `Ngày kết quả`, `Người thực hiện`, `Khoa thực hiện`).
 - `GET /api/export/monthly_summary`: Xuất báo cáo tổng hợp số ca XML và top 10 lỗi thường gặp theo từng tháng (đã chuẩn hóa loại trừ ca lỗi khỏi nhóm FAIL).
 - `GET /api/export/department_performance`: Xuất báo cáo phân tích hiệu suất sửa lỗi theo khoa phòng và phân tách từng sheet theo tháng (`Tháng MM-YYYY`), kèm dòng tổng cộng toàn viện.
 - `GET /api/export/daily-errors`: Xuất báo cáo tổng hợp lỗi theo ngày (Khoa - Số ca lỗi - Số lỗi - Số ca lỗi quá hạn > 7 ngày).
@@ -735,7 +742,7 @@ Nên cải thiện:
 
 ### 12.3. Sinh SQL bằng ghép chuỗi
 
-`build_reset_sql()` đưa `MA_LK` trực tiếp vào SQL.
+`build_reset_sql()` (và `build_combined_reset_sql()`) escape dấu `'` trong `MA_LK` trước khi đưa vào câu lệnh SQL để IT copy chạy trên SSMS.
 
 Nên cải thiện:
 
@@ -1038,6 +1045,7 @@ Admin xử lý:
 
 - `GET /api/records/admin/fail`
 - `POST /api/records/admin/loi/enrich-ma-may`
+- `POST /api/records/admin/loi/reset-sql`
 - `POST /api/records/{record_id}/admin-resolve`
 - `POST /api/records/admin/fail/reset`
 - `POST /api/records/admin/fail/resolve-month`
@@ -1158,33 +1166,27 @@ Hệ thống cung cấp cơ chế tự động hóa dữ liệu từ Cổng BHYT
 - `client_runner/Chay_RPA_May_Tram.bat`: Script khởi chạy `client_agent.py` trên máy trạm (tương thích cả khi chạy trong repo lẫn khi giải nén gói `.zip` độc lập).
 
 ### 19.3. Quy trình chuẩn hóa Luồng B (Tải danh sách đề nghị thanh toán & Tải gộp listbh.xlsx)
-1. **Lựa chọn Kỳ quyết toán & Tháng:** 
-   - Trên Cổng BHYT (`/DanhSachHSKCB/Index`), tự động chọn Kỳ quyết toán là **"Tháng"** (`cbx_thoigian`).
-   - Tự động chọn đúng **Tháng** theo tham số người dùng nhập (mặc định là Tháng hiện tại) qua DevExpress Client API (`cbx_thang.SetSelectedIndex(...)` / `ProcessItemClick(...)` / `SetValue(...)`) kèm fallback DOM click.
-2. **Cơ chế Điều khiển, Tùy chọn Tải gộp & Lưu trữ Theo Tháng:**
+1. **Lựa chọn Kỳ quyết toán, Năm & Tháng:** 
+   - Trên Cổng BHYT (`/DanhSachHSKCB/Index`), tự động chọn Kỳ quyết toán là **"Tháng"** (`cbx_thoigian`), chọn đúng **Năm** (`cbx_nam` theo tham số `nam` hoặc tự lùi năm qua `resolve_target_month_year()` khi tải tháng 12 vào đầu năm mới) và **Tháng** (`cbx_thang`).
+   - Khi chọn trạng thái (`cb_TrangThaiTT`), ưu tiên khớp chính xác hoàn toàn trước rồi mới kiểm tra chuỗi con và xác thực lại giá trị thực tế trên combo; chờ trọn vẹn vòng đời callback (`_wait_for_grid_callback_cycle()`) của `gvDanhSachHoSo` sau khi bấm Tìm kiếm, đọc tổng số dòng trên Pager để đối chiếu và bỏ qua bước 2 nếu `"Chưa đề nghị thanh toán"` báo `0` hồ sơ.
+2. **Xác thực toàn vẹn, Tùy chọn Tải gộp & Lưu trữ Theo Tháng:**
    - **Đồng bộ Ngày theo Tháng Quyết Toán:** Khi thay đổi `#b_thang` trên UI (`web_app/templates/portal_automation.html`, `portal_downloader/templates/index.html`), hàm `syncDateRangeWithMonth(thangVal)` tự động cập nhật `Từ ngày` – `Đến ngày` tương ứng; đồng thời `client_runner/client_agent.py` (`load_config()`) tự đặt lại `from_date`/`to_date` về tháng hiện tại nếu `client_config.json` đang lưu ngày cũ từ tháng trước.
-   - **Chế độ đơn (Mặc định):** Chọn trạng thái "Đã đề nghị thanh toán" (`cb_TrangThaiTT`), bấm Tìm kiếm (`bt_TimKiem`), mở menu Xuất Excel (`btnExport`) và click "Xuất excel" (`btnExportExcel`) trong khối `expect_download` kèm tiến trình Heartbeat theo dõi kết nối để tải về file kết quả.
+   - **Chế độ đơn (Mặc định):** Luôn tải vào file tạm trước, kiểm tra chữ ký `PK\x03\x04` và cột khóa chính qua `validate_listbh_excel_file()` (đối chiếu với tổng số dòng Pager nếu có; từ chối ghi đè `listbh.xlsx` nếu là HTML hoặc 0 dòng bất thường) rồi mới `os.replace()` thành `listbh.xlsx`.
    - **Chế độ tải gộp (Tùy chọn - Tích chọn "Tải gộp Chưa đề nghị"):**
-     - Đợt 1: Tải danh sách **"Đã đề nghị thanh toán"** $\rightarrow$ lưu file tạm `temp_listbh_da_de_nghi.xlsx`.
-     - Đợt 2: Tải tiếp danh sách **"Chưa đề nghị thanh toán"** $\rightarrow$ lưu file tạm `temp_listbh_chua_de_nghi.xlsx`.
+     - Đợt 1: Tải danh sách **"Đã đề nghị thanh toán"** $\rightarrow$ file tạm `temp_listbh_da_de_nghi.xlsx` + xác thực bắt buộc.
+     - Đợt 2: Tải tiếp danh sách **"Chưa đề nghị thanh toán"** $\rightarrow$ file tạm `temp_listbh_chua_de_nghi.xlsx` + xác thực (nếu 0 dòng thực tế thì giữ nguyên file Đợt 1, không nuốt ngoại lệ khi đọc).
      - Gộp dữ liệu: Đọc bằng `read_excel_preserving_ma_lk`, sử dụng `pd.concat([df_da, df_chua], ignore_index=True)` kèm `dropna(how="all")` và khử trùng lặp theo cột khóa (`Mã liên kết` / `MA_LK`), ghi ra `listbh.xlsx` với định dạng ô Text (`number_format = '@'`) chỉ trên cột `MA_LK` / `Mã liên kết` thông qua `_write_df_preserving_text_excel()` (giữ nguyên toàn bộ cấu trúc 22 cột gốc và chữ số `0` ở đầu/cuối).
    - **Bảo toàn nguyên bản `listbh.xlsx` & hiệu năng cao:** Khi Luồng B hoàn tất (`tai_chua_de_nghi=False`) hoặc khi Admin upload (`_save_and_archive_listbh()`), hệ thống **lưu nguyên vẹn 100% file gốc** vào `listbh.xlsx` (không cắt cột, không ghép nối nhiều kỳ gây nhân bản số dòng), đồng thời dọn sạch các file `listbh_YYYY_MM.xlsx` cũ nếu còn tồn tại. Tác vụ upload/đối soát đồng bộ chạy trên thread pool (`asyncio.to_thread()` với `SessionLocal()` riêng) để không khóa Event Loop Uvicorn, và kích hoạt gạch nợ `RESOLVED` tức thì cho các hồ sơ tồn đọng trên SQLite (`app_state.db`); việc bảo vệ các tháng cũ được quản lý hoàn toàn qua CSDL SQLite và `_compute_covered_months()`.
 3. **Đồng bộ toàn diện trên 3 nền tảng:**
-   - **WebApp Server (`/portal-automation`):** Giao diện thêm ô nhập Tháng và Checkbox "Tải gộp Chưa đề nghị", truyền tham số qua API `/api/automation/v2/flow-b`.
-   - **Công cụ Tải tại chỗ (`portal_downloader`):** Bổ sung ô nhập Tháng và Checkbox Tải gộp trên giao diện `downloader_server.py`.
-   - **Máy trạm RPA Client (`client_runner`):** Bổ sung trường cấu hình Tháng và Checkbox trên giao diện Tkinter `client_agent.py`, hỗ trợ nhận lệnh điều khiển từ xa từ WebApp hoặc bấm chạy trực tiếp tại máy trạm và tự động đẩy file `listbh.xlsx` đã gộp lên Server.
-4. **Thông báo hoàn tất & UI Khung log:** Tự động bật Modal Popup thông báo kết quả (chi tiết số lượng hồ sơ Đã đề nghị, Chưa đề nghị, tổng gộp, tháng quyết toán), nút tải file Excel về máy và nút kích hoạt đối soát CSDL HIS tức thì. Khung log thời gian thực duy trì cố định chiều cao tối đa với thanh cuộn tự động cuộn theo dòng mới.
+   - **WebApp Server (`/portal-automation`):** Giao diện thêm ô nhập Tháng và Checkbox "Tải gộp Chưa đề nghị", truyền tham số qua API `/api/automation/v2/flow-b` (hỗ trợ hiển thị trạng thái `partial` cảnh báo khi Luồng C có gói lỗi).
+   - **Công cụ Tải tại chỗ (`portal_downloader`):** Bổ sung ô nhập Tháng và Checkbox Tải gộp trên giao diện `downloader_server.py` (timeout `push-to-server` tăng lên `600s`).
+   - **Máy trạm RPA Client (`client_runner`):** Giao diện Tkinter `client_agent.py` ủy quyền hoàn toàn Luồng B/C sang `PortalAutomationService` dùng chung, truyền đủ `fromDate`/`toDate` khi đẩy file về Server với timeout `600s` và hỗ trợ cấu hình `fromSTT`/`toSTT`.
+4. **Thông báo hoàn tất & UI Khung log:** Tự động bật Modal Popup thông báo kết quả (chi tiết số lượng hồ sơ Đã đề nghị, Chưa đề nghị, tổng gộp, tháng quyết toán, hoặc cảnh báo thiếu gói nếu `partial`), nút tải file Excel về máy và nút kích hoạt đối soát CSDL HIS tức thì. Khung log thời gian thực duy trì cố định chiều cao tối đa với thanh cuộn tự động cuộn theo dòng mới.
 
 ### 19.4. Quy trình chuẩn hóa Luồng C (Tải danh sách lỗi chi tiết & Đối soát C)
-1. **Quy tắc ngày tìm kiếm (Today):** Dữ liệu bệnh án gửi cổng là trong ngày hôm nay (`Today`), dù đợt khám của bệnh nhân có thể từ những ngày trước đó. Hệ thống mở popup lịch bằng icon `#deTuNgay_B-1` -> Click nút **`Today`** (`#deTuNgay_DDD_C_BT` / `.dxeCalendarTodayButton_EIS`) đảm bảo máy chủ nhận đủ các trường ẩn của DevExpress.
-2. **Quy tắc phân trang 100 bản ghi/trang:** Mở Pager Dropdown `#gvDSKetQuaGuiHoso_DXPagerBottom_DDBImg` -> Click chọn dòng **`100`** -> Chờ bảng nạp xong dữ liệu mới.
-3. **Quy tắc lọc số `1` cột Lỗi:** Tự động nhận diện chỉ số cột Lỗi (`Lỗi`, `Số lỗi`, `Chi tiết lỗi`) -> Điền số `1` vào ô lọc `#gvDSKetQuaGuiHoso_DXFREditorcol{col}_I` -> Gửi phím Enter và chờ bảng cập nhật.
-4. **Cơ chế Mở Popup Chi tiết ca lỗi & Chống nghẽn Modal Mask:**
-   - Trước khi click mở dòng: Đợi lớp phủ `.dxpc-mask` và popup cũ biến mất hoàn toàn (`state="hidden"`).
-   - Sau khi click dòng: Đợi popup `#PopupNhanChiTietLoiHS_PW-0` và loading indicator bên trong nạp xong.
-   - Tìm và click nút "Xuất Excel" bên trong popup với `expect_download`.
-   - Đóng popup an toàn (`PopupNhanChiTietLoiHS.Hide()`) và đợi mask ẩn hẳn trước khi sang dòng tiếp theo.
-5. **Gom file bảo toàn chuỗi `MA_LK` bằng `openpyxl`, Chuẩn hóa `_CC` -> `/CC` & Đối chiếu Nguồn Tin Cậy HIS (`trusted_keys`):** Đọc trực tiếp ô `MA_LK` / `Mã liên kết` bằng `openpyxl` (`read_only=True`, giới hạn `max_row = len(df) + 1`, kiểm tra `cell.value`, `cell.data_type`, `cell.number_format` để khôi phục cả các ô lưu kiểu số có định dạng hiển thị thập phân như `0.000000`), chuyển đổi toàn bộ hậu tố `_CC`/`_cc` sang `/CC` ngay khi gộp `merge_excel_files()`, khử trùng lặp theo nội dung lỗi (loại trừ `STT`, `TT`, `MA_GD` để tránh nhân bản dòng khi gửi nhiều lần), ghi atomic thành `HoSoLoiChiTiet.xlsx` kèm khóa định dạng Text (`number_format = '@'`) trên cột `MA_LK`, và đối chiếu có căn cứ với tập `MA_LK` nguồn từ SQL Server HIS (`resolve_ma_lk_against_trusted_set` hỗ trợ cả mã có hậu tố `/CC` như `26.037040/CC` — không bao giờ tự ý thêm số `0` nếu không có căn cứ hoặc bị nhập nhằng).
+1. **Quy tắc ngày tìm kiếm (Today), Lọc `1` & Direct URL:** Thiết lập `Today`, lọc Cột 5 = `1` (`_wait_for_grid_callback_cycle`), chọn `100` dòng/trang (có kiểm tra lại `visible_rows`), click 2 lần header cột `Thời gian`, đọc tổng số gói lỗi từ Pager (`_get_grid_pager_info`) để cảnh báo nếu `total_items > to_stt`, sau đó tải từng gói `HSKCB...` qua `ExportExcelKPG_New?maGd={maGD}` kèm kiểm tra `PK\x03\x04` & ghi atomic.
+2. **Phân trang vượt ngưỡng 10 trang, Chống lặp & Retry cuối:** Sử dụng `_goto_next_grid_page()` (DevExpress `GotoPage` API + `.dxp-num` + nút `Next`), dùng `cumulative_offset` khi fallback STT, khóa chống tải trùng `seen_ma_gd` / `prev_page_sig`, và tự động retry thêm 1 lượt cuối cho các gói tải thất bại trước khi gộp; trả về `status = "partial"` cùng `failed_records` / `failed_files` nếu vẫn còn gói lỗi.
+3. **Gom file bảo toàn chuỗi `MA_LK` bằng `openpyxl`, Chuẩn hóa `_CC` -> `/CC` & Đối chiếu Nguồn Tin Cậy HIS (`trusted_keys`):** Đọc trực tiếp ô `MA_LK` / `Mã liên kết` bằng `openpyxl` (`read_only=True`, giới hạn `max_row = len(df) + 1`, kiểm tra `cell.value`, `cell.data_type`, `cell.number_format` để khôi phục cả các ô lưu kiểu số có định dạng hiển thị thập phân như `0.000000`), chuyển đổi toàn bộ hậu tố `_CC`/`_cc` sang `/CC` ngay khi gộp `merge_excel_files()`, khử trùng lặp theo nội dung lỗi (loại trừ `STT`, `TT`, `MA_GD` để tránh nhân bản dòng khi gửi nhiều lần; chuẩn hóa khoảng trắng & hoa/thường trên cột tạm), ghi atomic thành `HoSoLoiChiTiet.xlsx` kèm khóa định dạng Text (`number_format = '@'`) trên cột `MA_LK`, báo cáo `failed_files` nếu có tệp hỏng, và đối chiếu có căn cứ với tập `MA_LK` nguồn từ SQL Server HIS (`resolve_ma_lk_against_trusted_set`).
 
 ### 19.5. Cơ chế xử lý đối soát ca lỗi khi đã gửi cổng
 - Khi chạy Đối soát C: nếu một ca bệnh (`MA_LK`) vừa có trong danh sách đã gửi (`listbh`) nhưng lại xuất hiện trong file lỗi chi tiết (`HoSoLoiChiTiet.xlsx`):

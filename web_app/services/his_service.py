@@ -755,7 +755,8 @@ def build_reset_sql(keys: list[str], loai: str) -> str:
         else:
             loai = "Nội trú"
 
-    quoted = ",\n    ".join([f"'{k}'" for k in unique_keys])
+    quoted_values = [f"'{k.replace(chr(39), chr(39) * 2)}'" for k in unique_keys]
+    quoted = ",\n    ".join(quoted_values)
 
     if loai == "Ngoại trú":
         return f"""UPDATE xn
@@ -774,6 +775,31 @@ WHERE ba.SoBenhAn IN (
     {quoted}
 );
 """
+
+
+def build_combined_reset_sql(ngoai_tru_keys: list[str], noi_tru_keys: list[str]) -> str:
+    """
+    Sinh script SQL reset cờ xuất XML gộp cho danh sách ca Ngoại trú và/hoặc Nội trú đã chọn.
+    Tự động khử trùng lặp và chuẩn hóa hậu tố _CC -> /CC, giữ nguyên tách khối theo loại ca.
+    """
+    nt_unique = list(dict.fromkeys(chuan_hoa_ma_lk(k) for k in (ngoai_tru_keys or []) if chuan_hoa_ma_lk(k)))
+    noi_unique = list(dict.fromkeys(chuan_hoa_ma_lk(k) for k in (noi_tru_keys or []) if chuan_hoa_ma_lk(k)))
+
+    if not nt_unique and not noi_unique:
+        return "-- Không có mã nào để reset."
+
+    sections = []
+    if nt_unique:
+        sections.append(
+            f"-- RESET CO XUAT XML CA LOI - NGOAI TRU ({len(nt_unique)} ca)\n"
+            + build_reset_sql(nt_unique, "Ngoại trú")
+        )
+    if noi_unique:
+        sections.append(
+            f"-- RESET CO XUAT XML CA LOI - NOI TRU ({len(noi_unique)} ca)\n"
+            + build_reset_sql(noi_unique, "Nội trú")
+        )
+    return "\n".join(sections)
 
 def build_benhan_unlock_sql(keys: list[str], action_type: str) -> str:
     """

@@ -56,6 +56,96 @@ Nguyên tắc:
 
 ## Nhật ký thay đổi
 
+## 2026-12-12 08:25 - Antigravity (Gia Cố Luồng Automation B & C: Chống Thiếu Dữ Liệu, Vượt Trang >10, Xác Thực XLSX & Đồng Bộ `client_agent.py`)
+
+### Mục tiêu
+- Khắc phục các điểm có thể gây thiếu sót hoặc ghi đè mất dữ liệu ở cả Luồng B và Luồng C trong lõi RPA (`portal_automation.py`), WebApp API/UI, `portal_downloader`, và `client_runner`.
+- Giữ nguyên các quy ước nghiệp vụ đã thống nhất: giữ regex `HSKCB` cho Luồng C, giữ nguyên hành vi đăng nhập 1 lần đầu phiên, giữ `fromSTT`/`toSTT` do người dùng kiểm soát, và giữ thao tác click 2 lần cột `Thời gian`.
+
+### Thay đổi
+- `web_app/services/portal_automation.py`:
+  - Thêm `resolve_target_month_year()` (chọn cả Năm `cbx_nam` + Tháng `cbx_thang`, tự lùi năm nếu tải tháng lớn hơn tháng hiện tại), `is_valid_xlsx_bytes()` (kiểm tra byte signature `PK\x03\x04`), `validate_listbh_excel_file()` (chặn HTML giả danh, thiếu cột khóa chính, hoặc 0 dòng bất thường khi Cổng báo tổng > 0).
+  - Thêm `_get_grid_pager_info()`, `_wait_for_grid_callback_cycle()` (gắn hook `BeginCallback`/`EndCallback` DevExpress, loại bỏ race condition `sleep(1s)` trước khi xuất Excel), và `_goto_next_grid_page()` (`GotoPage` API + fallback `.dxp-num` + nút Next để chuyển trang an toàn vượt qua trang 10).
+  - **Luồng C (`_download_direct_record`, `merge_excel_files`, `run_flow_c`):** xác thực `PK\x03\x04` và ghi atomic ở từng gói; đọc tổng gói từ Pager & cảnh báo nếu `total_items > to_stt`; xác minh PageSize=100; dùng `cumulative_offset` khi fallback STT; chống trùng `seen_ma_gd` & kiểm tra trang lặp; retry thêm 1 lượt cuối cho các gói lỗi; trả `"status": "partial"` + `failed_count`/`failed_records` và `failed_files` khi có gói/tệp lỗi thay vì báo thành công giả.
+  - **Luồng B (`run_flow_b`):** chọn `cbx_nam` + `cbx_thang`; chọn `cb_TrangThaiTT` ưu tiên khớp chính xác + xác minh giá trị sau khi chọn; đóng popup cũ trước khi xuất Excel; tải vào tệp tạm rồi xác thực trước khi ghi đè `listbh.xlsx`; bỏ qua xuất đợt 2 nếu Cổng báo rõ 0 dòng `Chưa đề nghị thanh toán`; không nuốt lỗi đọc khi gộp 2 danh sách.
+- `web_app/main.py` & `portal_downloader/downloader_server.py`:
+  - Truyền thêm tham số `nam` cho Luồng B, trả bổ sung `year`, `expected_rows`, `failed_count`, `failed_records`, `portal_total_items`; tăng timeout `push-to-server` từ 120s lên 600s.
+- `web_app/templates/portal_automation.html` & `portal_downloader/templates/index.html`:
+  - Hỗ trợ hiển thị trạng thái `partial` (cảnh báo số gói tải lỗi / file hỏng ngay trên badge, log và modal).
+- `client_runner/client_agent.py`:
+  - Xóa hoàn toàn mã Playwright Luồng B/C cũ bị nhân bản; ủy quyền toàn bộ sang `PortalAutomationService` dùng chung (thừa hưởng mọi cơ chế chống mất dữ liệu, sửa lỗi Luồng B đẩy thiếu `fromDate`/`toDate`, tăng timeout upload lên 600s, bổ sung log thread-safe & input STT Luồng C).
+- `tests/test_safety_and_regression.py`:
+  - Bổ sung `test_automation_flow_b_c_reliability()`.
+
+### Nghiệp vụ ảnh hưởng
+- Ngăn triệt để tình trạng `listbh.xlsx` bị ghi đè bởi file rỗng/HTML hoặc mất một nửa khi gộp, tránh sinh `FAIL` giả hàng loạt.
+- Luồng C vượt qua giới hạn trang 10, đối soát tổng số gói trên Cổng và báo cáo rõ mọi gói tải/đọc lỗi (`partial`) thay vì im lặng bỏ sót.
+
+### Kiểm tra
+- `.\.venv\Scripts\python.exe -m py_compile web_app/services/portal_automation.py web_app/main.py portal_downloader/downloader_server.py client_runner/client_agent.py` $\rightarrow$ PASSED.
+- `.\.venv\Scripts\python.exe tests\test_xml_v2.py` $\rightarrow$ 10/10 PASSED.
+- `.\.venv\Scripts\python.exe tests\test_safety_and_regression.py` $\rightarrow$ 16/16 PASSED.
+- `.\.venv\Scripts\python.exe tests\test_validation_integration.py` $\rightarrow$ PASSED.
+
+## 2026-12-12 08:00 - Antigravity (Checkbox Chọn Ca & Sinh Script Reset Cờ Xuất Chỉ Đọc Tại Tab Danh Sách Dữ Liệu Lỗi)
+
+### Mục tiêu
+- Cho phép IT tích chọn từng ca lỗi (tick 1 dòng tự động tick toàn bộ các dòng lỗi cùng `MA_LK`, hỗ trợ Check All toàn bộ các ca khớp bộ lọc hiện tại và trạng thái `indeterminate`) ngay trên giao diện Tab 3 (`Danh sách dữ liệu lỗi`).
+- Bấm nút **Lấy Script Reset ca lỗi** để sinh câu lệnh SQL reset cờ xuất XML (`Export=0, Export1=0, Export_CV130=0`) cho đúng các ca đã chọn (tách rõ 2 khối Ngoại trú / Nội trú nếu chọn lẫn cả 2) **mà tuyệt đối không làm thay đổi trạng thái hay dữ liệu đang lưu**.
+
+### Thay đổi
+- `web_app/services/his_service.py`:
+  - Escape dấu nháy đơn (`'`) trong `build_reset_sql()`.
+  - Thêm `build_combined_reset_sql(ngoai_tru_keys, noi_tru_keys)` khử trùng lặp, chuẩn hóa `_CC` $\rightarrow$ `/CC` và tự động ghép riêng phần Ngoại trú (`TiepNhan`) và Nội trú (`BenhAn`) trong cùng 1 script.
+- `web_app/main.py`:
+  - Thêm API `POST /api/records/admin/loi/reset-sql` (`generate_loi_reset_sql`): nhận danh sách ca đã chọn (`items` / `ma_lks`), chuẩn hóa & khử trùng theo `MA_LK`, tự giải quyết `loai_ca` từ payload hoặc đọc `Record`/`TN.` và gọi `build_combined_reset_sql()`. Tuyệt đối chỉ đọc (không sửa `Record.status`, không tạo `RecordLog`, không gọi `db.commit()`, không chạy `UPDATE` lên HIS).
+- `web_app/templates/admin.html`:
+  - Tab 3 (`#tab_loi`): thêm cột Checkbox đầu bảng (tăng `colspan` từ 17 $\rightarrow$ 18), checkbox `#loiSelectAll` ở header (hỗ trợ `indeterminate`), cơ chế `selectedLoiCases` đồng bộ theo `MA_LK` qua tất cả dòng cùng ca kể cả khác trang, nút `📋 Lấy Script Reset ca lỗi (<n> ca)` và nút `Bỏ chọn` mở modal `openHisUnlockModal()` tự copy SQL.
+- `tests/test_safety_and_regression.py`:
+  - Bổ sung `test_loi_reset_sql_readonly_and_combined()` kiểm tra `build_combined_reset_sql()` và `generate_loi_reset_sql()` trên SQLite in-memory (xác minh không đổi `Record.status`, không sinh `RecordLog`).
+- `Project.md`, `INSTALL_WEB.md`, `xml_validation_tool_spec.md`: cập nhật đồng bộ tài liệu.
+
+### Nghiệp vụ ảnh hưởng
+- IT có thể lấy nhanh script SQL reset cờ xuất cho các ca `LOI` đã được khoa xử lý xong để đẩy lại XML lên cổng mà không cần mở từng ca hoặc làm sai lệch trạng thái dữ liệu đang lưu trên CheckBHYT.
+
+### Kiểm tra
+- `.\.venv\Scripts\python.exe -m py_compile web_app/services/his_service.py web_app/main.py` $\rightarrow$ PASSED.
+- `.\.venv\Scripts\python.exe tests\test_xml_v2.py` $\rightarrow$ 10/10 PASSED.
+- `.\.venv\Scripts\python.exe tests\test_safety_and_regression.py` $\rightarrow$ 15/15 PASSED.
+- `.\.venv\Scripts\python.exe tests\test_validation_integration.py` $\rightarrow$ PASSED.
+
+## 2026-12-10 15:55 - Antigravity (Sửa Tra Cứu `_CC` Trên `XML3_CV130` & Lọc Trùng Danh Sách Lỗi Toàn Diện 4 Tầng)
+
+### Mục tiêu
+- Xử lý triệt để trường hợp ca cấp cứu nội trú bị lỗi `MA_MAY` không tra cứu được thông tin dịch vụ/khoa thực hiện do bảng `dbo.XML3_CV130` (và `XML1_CV130`) trên `eHospital_ThienHanh` lưu `MA_LK` dạng `_CC` (ví dụ `26.050164_CC`), trong khi CheckBHYT chuẩn hóa `Record.ma_lk` dạng `/CC`.
+- Khử trùng lặp triệt để danh sách lỗi ở cả tầng gộp file, nạp DB, upload file lỗi và xuất Excel (4 sheet `GET /api/export/loi` và theo khoa `GET /api/export/dept/loi`), giữ nguyên tiêu chí `(MA_LK, MALOI, MOTALOI)` để bảo toàn nhiều dòng khác `Chi tiết thứ N` trên cùng một bệnh nhân.
+
+### Thay đổi
+- `web_app/services/ma_may_lookup_service.py`:
+  - Thêm `_expand_xml_ma_lk_variants()`: với mã cấp cứu chứa `/CC` (hoặc `_cc`), tự động sinh cả 2 biến thể `[_CC, /CC]` để truy vấn `dbo.XML3_CV130` / `dbo.XML1_CV130` bằng so sánh trực tiếp `=` (giữ nguyên SQL Index Seek), còn `_row_dict_from_raw()` chuẩn hóa kết quả trả về sang `/CC` để `match_lookup_rows_to_records()` khớp chính xác vào `Record`. Chuẩn hóa khóa khử trùng `rk` trong `_query_split_xml_and_staff()`.
+  - Thêm `deduplicate_loi_records()` trả về snapshot sạch (không làm biến đổi ORM trong phiên đọc), gộp các bản ghi trùng `(chuan_hoa_ma_lk(ma_lk).upper(), maloi.upper(), clean_error_desc(motaloi).lower())`, ưu tiên giữ bản ghi đã có tra cứu `MA_MAY` $\rightarrow$ `PENDING` $\rightarrow$ có ghi chú $\rightarrow$ cập nhật mới nhất, đồng thời kế thừa chi tiết dịch vụ và nối các ghi chú khác nhau bằng ` | `.
+  - Tích hợp `deduplicate_loi_records()` và khử trùng sheet `Tra cứu` (`seen_tracuu`) vào `write_loi_4sheet_excel()`.
+- `web_app/services/compare_service.py`:
+  - Nâng cấp `deduplicate_database_records()`: ưu tiên giữ bản ghi đã có thông tin tra cứu `MA_MAY` khi gộp trùng DB, kế thừa đủ 8 cột chi tiết dịch vụ từ bản ghi trùng trước khi xóa, và sửa `normalized_ma_lk = key[0]` để chuẩn hóa mọi `Record.ma_lk` dạng `_CC` về `/CC`.
+- `web_app/main.py`:
+  - Sửa `_process_upload_loi_sync()` (`POST /api/upload/loi`): chuyển `error_map[lk]` thành danh sách lỗi đã lọc trùng theo `(maloi, motaloi)` (không ghi đè nhiều dòng `LOI` khác nhau của cùng 1 hồ sơ thành 1 lỗi giống nhau), chuyển `FAIL` $\rightarrow$ `LOI` và bổ sung dòng `LOI` mới nếu hồ sơ có nhiều lỗi, sau đó gọi `deduplicate_database_records()` và `_enrich_ma_may_safe()`.
+  - Bổ sung `compare_service.deduplicate_database_records(db)` đầu `GET /api/export/loi` và `ma_may_lookup_service.deduplicate_loi_records(records)` trong `GET /api/export/dept/loi`.
+- `web_app/services/portal_automation.py`:
+  - Cập nhật `merge_excel_files()` chuẩn hóa khoảng trắng thừa và chữ hoa/thường trên cột tạm trước khi `drop_duplicates`, vẫn giữ nguyên hiển thị gốc của dòng được giữ lại.
+- `tests/test_safety_and_regression.py`:
+  - Bổ sung `test_cc_xml3_lookup_and_export_dedup()` kiểm tra truy vấn `_CC` vào SQL (`XML3_CV130`), lọc trùng `deduplicate_loi_records()` & 4 sheet Excel (vẫn giữ riêng `Chi tiết thứ 8` và `Chi tiết thứ 12`), lọc trùng DB `deduplicate_database_records()`, và `merge_excel_files()`.
+- Lưu ý phạm vi: Giữ nguyên cơ chế truy vấn Tab 9 (`web_app/xml_validator_v2/source_adapter.py`) theo xác nhận của người dùng.
+
+### Nghiệp vụ ảnh hưởng
+- Toàn bộ ca cấp cứu `/CC` thiếu hoặc sai định dạng `MA_MAY` đều tra cứu được dịch vụ, ngày giờ, người/khoa thực hiện từ `XML3_CV130`.
+- File Excel xuất lỗi toàn viện (4 sheet) và theo khoa không còn dòng trùng lặp do tải/nạp nhiều lần hoặc sai lệch dấu cách/hoa-thường/`_CC`.
+
+### Kiểm tra
+- `.\.venv\Scripts\python.exe -m py_compile web_app/services/ma_may_lookup_service.py web_app/services/compare_service.py web_app/services/portal_automation.py web_app/main.py` $\rightarrow$ PASSED.
+- `.\.venv\Scripts\python.exe tests\test_xml_v2.py` $\rightarrow$ 10/10 PASSED.
+- `.\.venv\Scripts\python.exe tests\test_safety_and_regression.py` $\rightarrow$ 14/14 PASSED.
+- `.\.venv\Scripts\python.exe tests\test_validation_integration.py` $\rightarrow$ PASSED.
+
 ## 2026-12-09 11:05 - Antigravity (Tự Động Hóa Tra Cứu Mã Máy `XML3_CV130`, Xuất Excel 4 Sheet & Hiển Thị Song Song 2 Khoa)
 
 ### Mục tiêu

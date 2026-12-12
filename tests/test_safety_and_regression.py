@@ -740,6 +740,433 @@ def test_ma_may_lookup_matching_4sheet_export_and_dual_department():
         db.close()
 
 
+def test_cc_xml3_lookup_and_export_dedup():
+    """
+    Xác thực 2 bản vá thực tế:
+    1. XML3_CV130 lưu MA_LK dạng '_CC': _expand_xml_ma_lk_variants & query_ma_may_details_from_his
+       phải truyền cả '_CC' vào SQL và chuẩn hóa kết quả trả về '/CC' để khớp Record.
+    2. Lọc trùng toàn diện:
+       - deduplicate_loi_records & write_loi_4sheet_excel gộp dòng trùng (_CC vs /CC, thừa khoảng trắng, khác hoa thường),
+         kế thừa chi tiết dịch vụ & ghi chú, giữ nguyên các dòng khác 'Chi tiết thứ N', và lọc trùng sheet 'Tra cứu'.
+       - compare_service.deduplicate_database_records chuẩn hóa ma_lk '_CC' -> '/CC' & kế thừa cột dịch vụ khi xóa trùng DB.
+       - portal_service.merge_excel_files gộp trùng dòng chỉ khác khoảng trắng thừa trong MOTALOI và khác MA_GD.
+    """
+    import tempfile
+    import datetime
+    import openpyxl
+    import pandas as pd
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from models import Base, Record
+    from services import his_service, compare_service, excel_service
+    from services.portal_automation import portal_service
+    from services.ma_may_lookup_service import (
+        _expand_xml_ma_lk_variants,
+        query_ma_may_details_from_his,
+        match_lookup_rows_to_records,
+        deduplicate_loi_records,
+        write_loi_4sheet_excel,
+    )
+
+    # 1. Biến thể _CC / /CC
+    assert _expand_xml_ma_lk_variants("26.050164/CC") == ["26.050164_CC", "26.050164/CC"]
+    assert _expand_xml_ma_lk_variants("26.050164_cc") == ["26.050164_CC", "26.050164/CC"]
+    assert _expand_xml_ma_lk_variants("26.050164") == ["26.050164"]
+
+    # 2. Mock pyodbc connection cho query_ma_may_details_from_his
+    executed_calls = []
+
+    class FakeCursor:
+        def __init__(self):
+            self.timeout = 0
+            self._rows = []
+
+        def execute(self, sql, params):
+            executed_calls.append((sql, tuple(params)))
+            # XML3_CV130 thực tế lưu '_CC'
+            if "26.050164_CC" in params:
+                self._rows = [
+                    (
+                        8,
+                        "26.050164_CC",
+                        "BN CAP CUU CC",
+                        "26162936",
+                        "01.0281.1510",
+                        "Đường máu mao mạch",
+                        "202612010710",
+                        "202612010715",
+                        "202612010720",
+                        "BS Nguyễn Văn Cấp Cứu",
+                        "Khoa Cấp cứu",
+                        "",
+                    )
+                ]
+            else:
+                self._rows = []
+
+        def fetchall(self):
+            return list(self._rows)
+
+        def close(self):
+            pass
+
+    class FakeConn:
+        def cursor(self):
+            return FakeCursor()
+
+        def close(self):
+            pass
+
+    orig_get_conn = his_service.get_conn
+    orig_discard_conn = his_service.discard_conn
+    try:
+        his_service.get_conn = lambda cfg: FakeConn()
+        his_service.discard_conn = lambda conn: None
+
+        lookup_rows = query_ma_may_details_from_his(
+            {"server": "dummy", "database": "dummy"},
+            ma_lk_dv_pairs=[("26.050164/CC", "01.0281.1510")],
+        )
+        assert len(executed_calls) == 1
+        assert "26.050164_CC" in executed_calls[0][1]
+        assert len(lookup_rows) == 1
+        assert lookup_rows[0]["MA_LK"] == "26.050164/CC"
+        assert lookup_rows[0]["TenPhongBan"] == "Khoa Cấp cứu"
+    finally:
+        his_service.get_conn = orig_get_conn
+        his_service.discard_conn = orig_discard_conn
+
+    rec_cc_target = Record(
+        id=101,
+        ma_lk="26.050164/CC",
+        ho_ten="BN CAP CUU CC",
+        ma_the="DN1",
+        ten_khoa="Khoa Nội",
+        ma_y_te="26162936",
+        ngay_ra_vien=datetime.date(2026, 12, 1),
+        type_group="LOI",
+        status="PENDING",
+        maloi="XML3",
+        motaloi="Chi tiết thứ 8: DVKT 01.0281.1510 thuộc danh mục DANH SÁCH DVKT PHẢI CÓ MÃ MÁY ĐI KÈM",
+    )
+    matched_cc = match_lookup_rows_to_records([rec_cc_target], lookup_rows)
+    assert len(matched_cc) == 1
+    assert rec_cc_target.ten_dich_vu == "Đường máu mao mạch"
+    assert rec_cc_target.khoa_thuc_hien == "Khoa Cấp cứu"
+
+    # 3. Kiểm tra deduplicate_loi_records & write_loi_4sheet_excel
+    rec_dup_un_enriched = Record(
+        id=201,
+        ma_lk="26.050164_cc",
+        ho_ten="BN CAP CUU CC",
+        ma_the="DN1",
+        ten_khoa="Khoa Nội",
+        ma_y_te="26162936",
+        ngay_ra_vien=datetime.date(2026, 12, 1),
+        type_group="LOI",
+        status="PENDING",
+        maloi="xml3 ",
+        motaloi="Chi tiết thứ 8:   DVKT 01.0281.1510   thuộc danh mục DANH SÁCH DVKT PHẢI CÓ MÃ MÁY ĐI KÈM ",
+        note="Ghi chú từ bản cũ",
+    )
+    rec_distinct_stt12 = Record(
+        id=202,
+        ma_lk="26.050164/CC",
+        ho_ten="BN CAP CUU CC",
+        ma_the="DN1",
+        ten_khoa="Khoa Nội",
+        ma_y_te="26162936",
+        ngay_ra_vien=datetime.date(2026, 12, 1),
+        type_group="LOI",
+        status="PENDING",
+        maloi="XML3",
+        motaloi="Chi tiết thứ 12: DVKT 01.0281.1510 thuộc danh mục DANH SÁCH DVKT PHẢI CÓ MÃ MÁY ĐI KÈM",
+        ma_dich_vu="01.0281.1510",
+        ten_dich_vu="Đường máu mao mạch (lần 2)",
+        ngay_yl="01/12/2026 14:10",
+        ngay_th_yl="01/12/2026 14:15",
+        ngay_kq="01/12/2026 14:20",
+        nguoi_thuc_hien="BS Trần Thị B",
+        khoa_thuc_hien="Khoa Cấp cứu",
+    )
+    deduped = deduplicate_loi_records([rec_dup_un_enriched, rec_cc_target, rec_distinct_stt12])
+    assert len(deduped) == 2, f"Expected 2 rows (stt 8 merged, stt 12 kept), got {len(deduped)}"
+    row_stt8 = [x for x in deduped if "thứ 8:" in x.motaloi][0]
+    assert row_stt8.ma_lk == "26.050164/CC"
+    assert row_stt8.ten_dich_vu == "Đường máu mao mạch"
+    assert "Ghi chú từ bản cũ" in row_stt8.note
+
+    with tempfile.TemporaryDirectory() as tmpd:
+        out_xlsx = os.path.join(tmpd, "DEDUP_TEST.xlsx")
+        write_loi_4sheet_excel([rec_dup_un_enriched, rec_cc_target, rec_distinct_stt12], out_xlsx)
+        wb = openpyxl.load_workbook(out_xlsx, data_only=False)
+        assert wb["Lỗi chung"].max_row == 3  # header + 2 unique rows
+        assert wb["Tra cứu"].max_row == 3
+        wb.close()
+
+    # 4. Kiểm tra compare_service.deduplicate_database_records trên SQLite in-memory
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine)
+    SessionLocalMem = sessionmaker(bind=engine)
+    db = SessionLocalMem()
+    try:
+        db_dup_plain = Record(
+            ma_lk="26.099999_CC", ho_ten="BN DB", ma_the="DN9", ten_khoa="Khoa Nội",
+            ma_y_te="26999", ngay_ra_vien=datetime.date(2026, 12, 2),
+            ngay_doi_soat=datetime.date(2026, 12, 8), type_group="LOI", status="PENDING",
+            maloi="XML3", motaloi="Chi tiết thứ 5: DVKT 01.0001 thuộc danh mục MA_MAY",
+            note="Note 1",
+        )
+        db_dup_enriched = Record(
+            ma_lk="26.099999/CC", ho_ten="BN DB", ma_the="DN9", ten_khoa="Khoa Nội",
+            ma_y_te="26999", ngay_ra_vien=datetime.date(2026, 12, 2),
+            ngay_doi_soat=datetime.date(2026, 12, 8), type_group="LOI", status="RESOLVED",
+            maloi="xml3", motaloi="Chi tiết thứ 5:   DVKT 01.0001 thuộc danh mục MA_MAY ",
+            ma_dich_vu="01.0001", ten_dich_vu="X-Quang", khoa_thuc_hien="Khoa CĐHA",
+            nguoi_thuc_hien="BS D", note="Note 2",
+        )
+        db_single_cc = Record(
+            ma_lk="26.088888_CC", ho_ten="BN CC", ma_the="DN8", ten_khoa="Khoa Nội",
+            ma_y_te="26888", ngay_ra_vien=datetime.date(2026, 12, 2),
+            ngay_doi_soat=datetime.date(2026, 12, 8), type_group="LOI", status="PENDING",
+            maloi="XML8", motaloi="TOMTAT_KQ trống",
+        )
+        db.add_all([db_dup_plain, db_dup_enriched, db_single_cc])
+        db.commit()
+
+        compare_service.deduplicate_database_records(db)
+        remaining = db.query(Record).filter(Record.type_group == "LOI").all()
+        assert len(remaining) == 2
+        by_lk = {r.ma_lk: r for r in remaining}
+        assert "26.099999/CC" in by_lk
+        assert "26.088888/CC" in by_lk
+        assert by_lk["26.099999/CC"].ten_dich_vu == "X-Quang"
+        assert "Note 1" in (by_lk["26.099999/CC"].note or "")
+        assert "Note 2" in (by_lk["26.099999/CC"].note or "")
+    finally:
+        db.close()
+
+    # 5. Kiểm tra portal_service.merge_excel_files gộp trùng khác khoảng trắng thừa & hoa thường
+    with tempfile.TemporaryDirectory() as tmpd2:
+        dl2 = os.path.join(tmpd2, "dl2")
+        os.makedirs(dl2, exist_ok=True)
+        out2 = os.path.join(tmpd2, "HoSoLoiChiTiet.xlsx")
+        df_a = pd.DataFrame([
+            {"MA_GD": "GD_1", "MALOI": "XML3", "MA_CSKCB": "66232", "MOTALOI": "Chi tiết thứ 1:  NGAY_YL trống", "MA_LK": "26.012340_CC"},
+        ])
+        df_b = pd.DataFrame([
+            {"MA_GD": "GD_2", "MALOI": "xml3", "MA_CSKCB": "66232", "MOTALOI": "chi tiết thứ 1: NGAY_YL trống ", "MA_LK": "26.012340/CC"},
+        ])
+        excel_service._write_df_preserving_text_excel(df_a, os.path.join(dl2, "a.xlsx"))
+        excel_service._write_df_preserving_text_excel(df_b, os.path.join(dl2, "b.xlsx"))
+        summary2 = portal_service.merge_excel_files(dl2, out2)
+        assert summary2["unique_records"] == 1
+        assert summary2["duplicates_removed"] == 1
+
+
+def test_loi_reset_sql_readonly_and_combined():
+    """
+    Xác thực:
+    1. his_service.build_combined_reset_sql() sinh đúng khối Ngoại trú, Nội trú, hoặc gộp 2 khối,
+       khử trùng lặp và chuẩn hóa _CC -> /CC.
+    2. main.generate_loi_reset_sql() trên DB in-memory sinh script chính xác cho các ca lỗi được chọn,
+       tuyệt đối chỉ đọc (không đổi Record.status, không tạo RecordLog).
+    """
+    import datetime
+    from types import SimpleNamespace
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from models import Base, Record, RecordLog
+    import main as web_main
+
+    # 1. Unit check build_combined_reset_sql
+    sql_nt_only = his_service.build_combined_reset_sql(["TN.2612.0001", "TN.2612.0001"], [])
+    assert "FROM TiepNhan tn" in sql_nt_only
+    assert "FROM BenhAn ba" not in sql_nt_only
+    assert sql_nt_only.count("TN.2612.0001") == 1
+
+    sql_noi_only = his_service.build_combined_reset_sql([], ["26.050164_cc"])
+    assert "FROM BenhAn ba" in sql_noi_only
+    assert "FROM TiepNhan tn" not in sql_noi_only
+    assert "26.050164/CC" in sql_noi_only
+
+    sql_mixed = his_service.build_combined_reset_sql(
+        ["TN.2612.0002", "TN.2612.0002"],
+        ["26.050164_CC", "26.050165"],
+    )
+    assert "NGOAI TRU (1 ca)" in sql_mixed
+    assert "NOI TRU (2 ca)" in sql_mixed
+    assert "TN.2612.0002" in sql_mixed
+    assert "26.050164/CC" in sql_mixed and "26.050165" in sql_mixed
+
+    # 2. Endpoint generate_loi_reset_sql Read-Only verification on in-memory DB
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine)
+    SessionLocalMem = sessionmaker(bind=engine)
+    db = SessionLocalMem()
+    try:
+        r_nt_1 = Record(
+            ma_lk="TN.2612.0001", ho_ten="BN NT", ma_the="DN1", ten_khoa="PK 1",
+            loai_ca="Ngoại trú", ngay_ra_vien=datetime.date(2026, 12, 10),
+            ngay_doi_soat=datetime.date(2026, 12, 11), type_group="LOI", status="PENDING",
+            maloi="XML3", motaloi="Lỗi 1",
+        )
+        r_nt_2 = Record(
+            ma_lk="TN.2612.0001", ho_ten="BN NT", ma_the="DN1", ten_khoa="PK 1",
+            loai_ca="Ngoại trú", ngay_ra_vien=datetime.date(2026, 12, 10),
+            ngay_doi_soat=datetime.date(2026, 12, 11), type_group="LOI", status="PENDING",
+            maloi="XML8", motaloi="Lỗi 2",
+        )
+        r_cc = Record(
+            ma_lk="26.050164_CC", ho_ten="BN CC", ma_the="DN2", ten_khoa="Khoa CC",
+            loai_ca="Nội trú", ngay_ra_vien=datetime.date(2026, 12, 10),
+            ngay_doi_soat=datetime.date(2026, 12, 11), type_group="LOI", status="PENDING",
+            maloi="XML3", motaloi="Lỗi CC",
+        )
+        db.add_all([r_nt_1, r_nt_2, r_cc])
+        db.commit()
+
+        admin_user = SimpleNamespace(username="admin_test", role="admin", department_name="")
+        res = web_main.generate_loi_reset_sql(
+            payload={
+                "items": [
+                    {"ma_lk": "TN.2612.0001", "loai_ca": "Ngoại trú"},
+                    {"ma_lk": "TN.2612.0001", "loai_ca": "Ngoại trú"},
+                    {"ma_lk": "26.050164_cc"},  # Kiểm tra fallback tự lookup DB & chuẩn hóa _CC -> /CC
+                ]
+            },
+            user=admin_user,
+            db=db,
+        )
+        assert res["success"] is True
+        assert res["total_cases"] == 2
+        assert res["ngoai_tru_count"] == 1
+        assert res["noi_tru_count"] == 1
+        assert "FROM TiepNhan tn" in res["sql_command"]
+        assert "FROM BenhAn ba" in res["sql_command"]
+        assert res["sql_command"].count("TN.2612.0001") == 1
+        assert "26.050164/CC" in res["sql_command"]
+
+        # Đảm bảo tuyệt đối không thay đổi dữ liệu trong DB
+        for r in db.query(Record).all():
+            assert r.status == "PENDING", f"Record status bị thay đổi trái phép: {r.status}"
+        assert db.query(RecordLog).count() == 0, "Không được ghi RecordLog khi chỉ lấy script reset ca lỗi!"
+    finally:
+        db.close()
+
+
+def test_automation_flow_b_c_reliability():
+    """
+    Xác thực các cơ chế chống thiếu/sai sót dữ liệu ở Luồng B & Luồng C:
+    1. resolve_target_month_year() suy luận chính xác tháng/năm qua mốc chuyển năm.
+    2. is_valid_xlsx_bytes() loại bỏ HTML/payload rỗng và chấp nhận chuẩn PK ZIP.
+    3. validate_listbh_excel_file() chặn file HTML, thiếu cột khóa chính, hoặc 0 dòng bất thường;
+       cho phép 0 dòng khi allow_empty=True và expected_total=0; bảo toàn số 0 ở cuối MA_LK.
+    4. merge_excel_files() ghi nhận failed_files / failed_file_count khi gặp tệp con hỏng mà không nuốt lỗi.
+    5. client_runner/client_agent.py ủy quyền trực tiếp sang PortalAutomationService.
+    """
+    import tempfile
+    import datetime
+    import importlib.util
+    import pandas as pd
+    from services import excel_service
+    from services.portal_automation import (
+        portal_service,
+        resolve_target_month_year,
+        is_valid_xlsx_bytes,
+        validate_listbh_excel_file,
+    )
+
+    # 1. Năm/tháng quyết toán
+    assert resolve_target_month_year(thang="12", nam="2025", now=datetime.datetime(2026, 12, 12)) == ("12", "2025")
+    assert resolve_target_month_year(thang=12, nam=None, now=datetime.datetime(2027, 1, 5)) == ("12", "2026")
+    assert resolve_target_month_year(thang=12, nam=None, now=datetime.datetime(2026, 12, 12)) == ("12", "2026")
+
+    # 2. Byte signature XLSX
+    assert not is_valid_xlsx_bytes(b"")
+    assert not is_valid_xlsx_bytes(b"<html><body>Login required</body></html>" * 10)
+    assert is_valid_xlsx_bytes(b"PK\x03\x04" + b"\x00" * 120)
+
+    with tempfile.TemporaryDirectory() as tmpd:
+        # 3a. Chặn HTML giả danh .xlsx
+        html_xlsx = os.path.join(tmpd, "html_fake.xlsx")
+        with open(html_xlsx, "wb") as f:
+            f.write(b"<!DOCTYPE html><html><body>Session expired</body></html>" * 20)
+        raised_html = False
+        try:
+            validate_listbh_excel_file(html_xlsx, "Đã đề nghị thanh toán", expected_total=10)
+        except ValueError:
+            raised_html = True
+        assert raised_html, "Phải báo lỗi khi tệp listbh là HTML!"
+
+        # 3b. Chặn tệp thiếu cột MA_LK / Mã liên kết
+        bad_cols_xlsx = os.path.join(tmpd, "bad_cols.xlsx")
+        pd.DataFrame([{"ColA": "1", "ColB": "2"}]).to_excel(bad_cols_xlsx, index=False)
+        raised_cols = False
+        try:
+            validate_listbh_excel_file(bad_cols_xlsx, "Đã đề nghị thanh toán", expected_total=1)
+        except ValueError:
+            raised_cols = True
+        assert raised_cols, "Phải báo lỗi khi tệp listbh thiếu cột Mã liên kết / MA_LK!"
+
+        # 3c. Chặn tệp 0 dòng khi Cổng báo > 0 dòng
+        empty_rows_xlsx = os.path.join(tmpd, "empty_rows.xlsx")
+        pd.DataFrame(columns=["Mã liên kết", "Ngày ra"]).to_excel(empty_rows_xlsx, index=False)
+        raised_empty = False
+        try:
+            validate_listbh_excel_file(empty_rows_xlsx, "Đã đề nghị thanh toán", expected_total=50, allow_empty=False)
+        except ValueError:
+            raised_empty = True
+        assert raised_empty, "Phải chặn tệp 0 dòng khi Cổng báo expected_total=50!"
+
+        # 3d. Chấp nhận 0 dòng khi allow_empty=True & expected_total=0
+        df_zero, cnt_zero = validate_listbh_excel_file(
+            empty_rows_xlsx, "Chưa đề nghị thanh toán", expected_total=0, allow_empty=True
+        )
+        assert cnt_zero == 0 and df_zero.empty
+
+        # 3e. Chấp nhận tệp hợp lệ và bảo toàn số 0 cuối
+        valid_xlsx = os.path.join(tmpd, "valid_listbh.xlsx")
+        df_ok = pd.DataFrame([
+            {"Mã liên kết": "26.035530", "Ngày ra": "2026-12-10"},
+            {"Mã liên kết": "26.037040_CC", "Ngày ra": "2026-12-11"},
+        ])
+        excel_service._write_df_preserving_text_excel(df_ok, valid_xlsx)
+        df_val, cnt_val = validate_listbh_excel_file(valid_xlsx, "Đã đề nghị thanh toán", expected_total=2)
+        assert cnt_val == 2
+        assert list(df_val["Mã liên kết"]) == ["26.035530", "26.037040_CC"]
+
+        # 4. merge_excel_files báo cáo chính xác tệp hỏng thay vì nuốt lỗi im lặng
+        merge_dir = os.path.join(tmpd, "merge_c")
+        os.makedirs(merge_dir, exist_ok=True)
+        out_c = os.path.join(tmpd, "HoSoLoiChiTiet_out.xlsx")
+        df_good = pd.DataFrame([
+            {"MA_GD": "HSKCB1", "MALOI": "XML3", "MA_CSKCB": "66232", "MOTALOI": "Chi tiết thứ 1: Lỗi A", "MA_LK": "26.050100"},
+        ])
+        excel_service._write_df_preserving_text_excel(df_good, os.path.join(merge_dir, "good.xlsx"))
+        with open(os.path.join(merge_dir, "corrupt.xlsx"), "wb") as f:
+            f.write(b"NOT_A_VALID_EXCEL_FILE" * 10)
+        summary_c = portal_service.merge_excel_files(merge_dir, out_c)
+        assert summary_c["unique_records"] == 1
+        assert summary_c["failed_file_count"] == 1
+        assert summary_c["failed_files"] == ["corrupt.xlsx"]
+
+    # 5. Xác minh client_runner/client_agent.py sử dụng PortalAutomationService dùng chung
+    client_agent_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "client_runner", "client_agent.py"))
+    spec = importlib.util.spec_from_file_location("client_agent_test_mod", client_agent_path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+        assert hasattr(mod, "PortalAutomationService")
+        assert not hasattr(mod.ClientRPAGui, "_ensure_login")
+        src = inspect.getsource(mod.ClientRPAGui)
+        assert "self.rpa_service.run_flow_b" in src
+        assert "self.rpa_service.run_flow_c" in src
+    finally:
+        sys.modules.pop(spec.name, None)
+
+
 if __name__ == "__main__":
     test_sql_safety_source_adapter()
     print("test_sql_safety_source_adapter: PASSED")
@@ -767,4 +1194,10 @@ if __name__ == "__main__":
     print("test_flow_c_merge_cc_and_trailing_zero_preservation: PASSED")
     test_ma_may_lookup_matching_4sheet_export_and_dual_department()
     print("test_ma_may_lookup_matching_4sheet_export_and_dual_department: PASSED")
+    test_cc_xml3_lookup_and_export_dedup()
+    print("test_cc_xml3_lookup_and_export_dedup: PASSED")
+    test_loi_reset_sql_readonly_and_combined()
+    print("test_loi_reset_sql_readonly_and_combined: PASSED")
+    test_automation_flow_b_c_reliability()
+    print("test_automation_flow_b_c_reliability: PASSED")
     print("ALL SAFETY & REGRESSION CHECKS PASSED!")

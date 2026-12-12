@@ -202,6 +202,7 @@ async def handle_flow_b(data: dict):
     save_config(data)
     _sync_rpa_config(data)
     thang = data.get("thang", None)
+    nam = data.get("nam", None)
     tai_chua_de_nghi = bool(data.get("taiChuaDeNghi", False) or data.get("tai_chua_de_nghi", False))
     try:
         result = await asyncio.to_thread(
@@ -209,7 +210,8 @@ async def handle_flow_b(data: dict):
             add_log,
             "",
             thang,
-            tai_chua_de_nghi
+            tai_chua_de_nghi,
+            nam
         )
         result["flow"] = "B"
         return result
@@ -288,7 +290,7 @@ async def handle_push_to_server(data: dict):
                 "fromDate": from_date,
                 "toDate": to_date
             }
-            return requests.post(upload_endpoint, files=files, data=form_payload, timeout=120)
+            return requests.post(upload_endpoint, files=files, data=form_payload, timeout=600)
 
     try:
         resp = await asyncio.to_thread(do_upload)

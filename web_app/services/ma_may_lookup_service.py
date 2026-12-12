@@ -1,5 +1,6 @@
 import datetime
 import re
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
@@ -66,6 +67,21 @@ def format_xml_datetime_str(val: Any) -> str:
         except ValueError:
             pass
     return s
+
+
+def _expand_xml_ma_lk_variants(ma_lk: Any) -> List[str]:
+    """
+    Sinh các biến thể khóa MA_LK để truy vấn dbo.XML3_CV130 / dbo.XML1_CV130 bằng so sánh '=' (Index Seek).
+    Trong XML3_CV130 của HIS, ca cấp cứu nội trú thường lưu hậu tố '_CC' (vd: 26.050164_CC)
+    trong khi CheckBHYT chuẩn hóa '/CC' -> ưu tiên '_CC' trước rồi giữ '/CC' làm fallback.
+    """
+    slash_form = his_service.chuan_hoa_ma_lk(ma_lk).upper()
+    if not slash_form:
+        return []
+    if "/CC" in slash_form:
+        underscore_form = slash_form.replace("/CC", "_CC")
+        return [underscore_form, slash_form]
+    return [slash_form]
 
 
 def classify_loi_sheet(maloi: str, motaloi: str) -> str:
@@ -157,7 +173,7 @@ def _query_split_xml_and_staff(
                 """
                 cur_xml.execute(sql, params)
                 for r in cur_xml.fetchall():
-                    rk = (str(r[1] or "").strip().upper(), str(r[4] or "").strip(), str(r[0] or ""))
+                    rk = (his_service.chuan_hoa_ma_lk(r[1]).upper(), str(r[4] or "").strip(), str(r[0] or ""))
                     if rk not in seen_row_keys:
                         seen_row_keys.add(rk)
                         raw_xml_rows.append(tuple(r))
@@ -177,7 +193,7 @@ def _query_split_xml_and_staff(
                 """
                 cur_xml.execute(sql, tuple(chunk))
                 for r in cur_xml.fetchall():
-                    rk = (str(r[1] or "").strip().upper(), str(r[4] or "").strip(), str(r[0] or ""))
+                    rk = (his_service.chuan_hoa_ma_lk(r[1]).upper(), str(r[4] or "").strip(), str(r[0] or ""))
                     if rk not in seen_row_keys:
                         seen_row_keys.add(rk)
                         raw_xml_rows.append(tuple(r))
@@ -228,7 +244,9 @@ def query_ma_may_details_from_his(
 ) -> List[Dict[str, Any]]:
     """
     Truy vấn chi tiết dịch vụ & người thực hiện/khoa thực hiện từ XML3_CV130 trên SQL Server HIS (Read-Only).
-    Tự động chuẩn hóa _CC -> /CC khi truy vấn và fallback sang CSDL XML nếu HIS không chứa bảng XML3_CV130.
+    XML3_CV130 lưu ca cấp cứu dạng _CC nên truy vấn cả biến thể _CC và /CC fallback;
+    kết quả trả về được _row_dict_from_raw() chuẩn hóa về /CC để khớp Record.ma_lk.
+    Fallback sang CSDL XML nếu HIS không chứa bảng XML3_CV130.
     """
     def log(msg: str):
         if log_callback:
@@ -242,19 +260,21 @@ def query_ma_may_details_from_his(
     unique_pairs: List[Tuple[str, str]] = []
     seen_pairs = set()
     for lk, dv in ma_lk_dv_pairs:
-        sql_lk = his_service.chuan_hoa_ma_lk(lk).upper()
         dv_clean = str(dv or "").strip()
-        if sql_lk and dv_clean and (sql_lk, dv_clean) not in seen_pairs:
-            seen_pairs.add((sql_lk, dv_clean))
-            unique_pairs.append((sql_lk, dv_clean))
+        if not dv_clean:
+            continue
+        for xml_lk in _expand_xml_ma_lk_variants(lk):
+            if (xml_lk, dv_clean) not in seen_pairs:
+                seen_pairs.add((xml_lk, dv_clean))
+                unique_pairs.append((xml_lk, dv_clean))
 
     unique_lks_only: List[str] = []
     seen_lks = set()
     for lk in (ma_lk_only_list or []):
-        sql_lk = his_service.chuan_hoa_ma_lk(lk).upper()
-        if sql_lk and sql_lk not in seen_lks:
-            seen_lks.add(sql_lk)
-            unique_lks_only.append(sql_lk)
+        for xml_lk in _expand_xml_ma_lk_variants(lk):
+            if xml_lk not in seen_lks:
+                seen_lks.add(xml_lk)
+                unique_lks_only.append(xml_lk)
 
     if not unique_pairs and not unique_lks_only:
         return []
@@ -548,13 +568,95 @@ def enrich_ma_may_records(
     }
 
 
+def deduplicate_loi_records(records: List[Any]) -> List[Any]:
+    """
+    Khử trùng danh sách bản ghi lỗi khi xuất Excel mà không làm biến đổi ORM Record gốc trong session.
+    Nhóm theo (chuan_hoa_ma_lk(ma_lk).upper(), maloi.upper(), clean_error_desc(motaloi).lower())
+    để giữ nguyên các dòng khác 'Chi tiết thứ N' nhưng gộp sạch dòng trùng lặp.
+    """
+    if not records:
+        return []
+
+    grouped: Dict[Tuple[str, str, str], List[Any]] = {}
+    for rec in records:
+        norm_lk = his_service.chuan_hoa_ma_lk(getattr(rec, "ma_lk", "")).upper()
+        norm_maloi = str(getattr(rec, "maloi", "") or "").strip().upper()
+        norm_mota_clean = compare_service.clean_error_desc(str(getattr(rec, "motaloi", "") or ""))
+        key = (norm_lk, norm_maloi, norm_mota_clean.lower())
+        grouped.setdefault(key, []).append(rec)
+
+    deduped: List[Any] = []
+    inherit_fields = (
+        "ho_ten", "ma_the", "ten_khoa", "loai_ca", "ma_y_te",
+        "ngay_ra_vien", "ngay_ra",
+        "ma_dich_vu", "ten_dich_vu", "ngay_yl", "ngay_th_yl",
+        "ngay_kq", "nguoi_thuc_hien", "khoa_thuc_hien", "ma_may",
+        "tong_tien", "tien_bhyt", "status",
+    )
+
+    for (norm_lk, norm_maloi, _), rec_list in grouped.items():
+        if len(rec_list) > 1:
+            rec_list_sorted = sorted(
+                rec_list,
+                key=lambda r: (
+                    1 if (
+                        getattr(r, "ten_dich_vu", "")
+                        or getattr(r, "khoa_thuc_hien", "")
+                        or getattr(r, "nguoi_thuc_hien", "")
+                        or getattr(r, "ma_may", "")
+                    ) else 0,
+                    1 if getattr(r, "status", "") == "PENDING" else 0,
+                    1 if getattr(r, "note", "") else 0,
+                    getattr(r, "updated_at", None) or datetime.datetime.min,
+                    getattr(r, "id", 0) or 0,
+                ),
+                reverse=True,
+            )
+        else:
+            rec_list_sorted = rec_list
+
+        best = rec_list_sorted[0]
+        snapshot_data: Dict[str, Any] = {
+            "id": getattr(best, "id", None),
+            "ma_lk": norm_lk,
+            "maloi": norm_maloi,
+            "motaloi": compare_service.clean_error_desc(str(getattr(best, "motaloi", "") or "")),
+        }
+        for fld in inherit_fields:
+            val = getattr(best, fld, None)
+            if val in (None, "", 0, 0.0):
+                for sib in rec_list_sorted[1:]:
+                    sib_val = getattr(sib, fld, None)
+                    if sib_val not in (None, "", 0, 0.0):
+                        val = sib_val
+                        break
+            snapshot_data[fld] = val
+
+        notes: List[str] = []
+        seen_notes = set()
+        for item in rec_list_sorted:
+            raw_note = str(getattr(item, "note", "") or "").strip()
+            if not raw_note:
+                continue
+            for part in raw_note.split("|"):
+                p = part.strip()
+                if p and p not in seen_notes:
+                    seen_notes.add(p)
+                    notes.append(p)
+        snapshot_data["note"] = " | ".join(notes)
+
+        deduped.append(SimpleNamespace(**snapshot_data))
+
+    return deduped
+
+
 def write_loi_4sheet_excel(
     records: List[Any],
     out_path: str,
     resolve_loai_ca_fn: Optional[Callable[[Any], str]] = None,
 ) -> None:
     """
-    Xuất danh sách lỗi chuẩn hóa 4 sheet:
+    Xuất danh sách lỗi chuẩn hóa 4 sheet (tự động khử trùng lặp đầu ra):
     1. 'Lỗi chung' (17 cột, điền giá trị trực tiếp từ DB đã tra cứu, sắp xếp theo Ngày ra viện -> MA_LK -> Ngày y lệnh)
     2. 'Vi tính' (lỗi lệch làm tròn T_BNCCT/T_BHTT/T_BNTT...)
     3. 'Lỗi thầu thuốc' (lỗi TT_THAU / MA_THUOC)
@@ -562,6 +664,8 @@ def write_loi_4sheet_excel(
     """
     import pandas as pd
     from services import excel_service
+
+    records = deduplicate_loi_records(records)
 
     def _get_loai_ca(r):
         if resolve_loai_ca_fn:
@@ -575,6 +679,7 @@ def write_loi_4sheet_excel(
     vitinh_rows = []
     thau_rows = []
     tracuu_rows = []
+    seen_tracuu = set()
 
     for r in records:
         loai_ca = _get_loai_ca(r)
@@ -654,19 +759,33 @@ def write_loi_4sheet_excel(
 
         info_mm = parse_ma_may_error_info(maloi, motaloi)
         if info_mm or ten_dv or khoa_th or nguoi_th:
-            tracuu_rows.append({
-                "MA_LK": ma_lk,
-                "HO_TEN": ho_ten,
-                "MA_BN": str(ma_y_te or ""),
-                "MA_DICH_VU": ma_dv or (info_mm["ma_dich_vu"] if info_mm else ""),
-                "TEN_DICH_VU": ten_dv,
-                "NGAY_YL": ngay_yl,
-                "NGAY_TH_YL": ngay_th_yl,
-                "NGAY_KQ": ngay_kq,
-                "NGUOI_THUC_HIEN": nguoi_th,
-                "TenPhongBan": khoa_th,
-                "MA_MAY": ma_may,
-            })
+            ma_dv_val = ma_dv or (info_mm["ma_dich_vu"] if info_mm else "")
+            tc_key = (
+                ma_lk.upper(),
+                ma_dv_val,
+                ten_dv,
+                ngay_yl,
+                ngay_th_yl,
+                ngay_kq,
+                nguoi_th,
+                khoa_th,
+                ma_may,
+            )
+            if tc_key not in seen_tracuu:
+                seen_tracuu.add(tc_key)
+                tracuu_rows.append({
+                    "MA_LK": ma_lk,
+                    "HO_TEN": ho_ten,
+                    "MA_BN": str(ma_y_te or ""),
+                    "MA_DICH_VU": ma_dv_val,
+                    "TEN_DICH_VU": ten_dv,
+                    "NGAY_YL": ngay_yl,
+                    "NGAY_TH_YL": ngay_th_yl,
+                    "NGAY_KQ": ngay_kq,
+                    "NGUOI_THUC_HIEN": nguoi_th,
+                    "TenPhongBan": khoa_th,
+                    "MA_MAY": ma_may,
+                })
 
     # Sắp xếp sheet 'Lỗi chung': Ngày ra viện -> MA_LK -> Ngày y lệnh
     def _sort_chung_key(item):

@@ -1106,25 +1106,38 @@
                 });
                 const data = await res.json();
 
-                if (data.status === 'success') {
-                    statusBadge.className = 'badge badge-success';
-                    statusBadge.textContent = 'Thành công';
-                    
+                if (data.status === 'success' || data.status === 'partial') {
+                    const isPartial = (data.status === 'partial');
+                    const failedCnt = data.failed_count || 0;
                     const summary = data.summary || {};
-                    document.getElementById('resultTitle').textContent = 'HOÀN TẤT TẢI & GỘP LỖI CHI TIẾT';
+                    const failedFileCnt = summary.failed_file_count || 0;
+
+                    statusBadge.className = isPartial ? 'badge badge-error' : 'badge badge-success';
+                    statusBadge.textContent = isPartial ? `Hoàn tất (thiếu ${failedCnt} gói)` : 'Thành công';
+                    
+                    document.getElementById('resultTitle').textContent = isPartial
+                        ? `HOÀN TẤT CÓ CẢNH BÁO (${failedCnt} gói tải lỗi / ${failedFileCnt} file hỏng)`
+                        : 'HOÀN TẤT TẢI & GỘP LỖI CHI TIẾT';
                     document.getElementById('statFiles').textContent = summary.total_files || data.downloaded_count || 0;
                     document.getElementById('statRecords').textContent = summary.unique_records || 0;
                     document.getElementById('statDuplicates').textContent = summary.duplicates_removed || 0;
                     
                     btnDownloadFile.href = '/api/automation/v2/download-file?file_type=error_detail';
                     resultPanel.classList.add('active');
-                    appendLog('\n🎉 LUỒNG C HOÀN TẤT THÀNH CÔNG! Bạn có thể bấm "Nạp vào CSDL đối soát" để kiểm tra ngay.');
+                    if (isPartial) {
+                        const failedListStr = (data.failed_records || []).map(x => `STT ${x.stt}: ${x.maGD}`).join(', ');
+                        appendLog(`\n⚠️ LUỒNG C HOÀN TẤT NHƯNG BỊ THIẾU DỮ LIỆU! Gói tải lỗi (${failedCnt}): ${failedListStr || 'Xem log phía trên'}. File hỏng khi gộp: ${failedFileCnt}.`);
+                    } else {
+                        appendLog('\n🎉 LUỒNG C HOÀN TẤT THÀNH CÔNG! Bạn có thể bấm "Nạp vào CSDL đối soát" để kiểm tra ngay.');
+                    }
 
                     showCompletionModal(
-                        'HOÀN TẤT TẢI & GỘP LỖI CHI TIẾT (LUỒNG C)!',
-                        'Đã tải và tổng hợp thành công toàn bộ hồ sơ lỗi chi tiết theo QĐ 3176.',
+                        isPartial ? 'CẢNH BÁO: LUỒNG C BỊ THIẾU MỘT SỐ GÓI LỖI!' : 'HOÀN TẤT TẢI & GỘP LỖI CHI TIẾT (LUỒNG C)!',
+                        data.message || (isPartial
+                            ? `Có ${failedCnt} gói tải thất bại và ${failedFileCnt} file lỗi không đọc được.`
+                            : 'Đã tải và tổng hợp thành công toàn bộ hồ sơ lỗi chi tiết theo QĐ 3176.'),
                         'HoSoLoiChiTiet.xlsx',
-                        `${summary.unique_records || 0} bản ghi (Đã lọc ${summary.duplicates_removed || 0} trùng)`,
+                        `${summary.unique_records || 0} bản ghi (Đã lọc ${summary.duplicates_removed || 0} trùng${isPartial ? `, thiếu ${failedCnt} gói` : ''})`,
                         '/api/automation/v2/download-file?file_type=error_detail'
                     );
                 } else if (data.status === 'stopped') {

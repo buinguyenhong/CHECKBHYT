@@ -856,6 +856,25 @@
             line-height: 1.45 !important;
             word-break: break-word !important;
         }
+        .loi-case-checkbox {
+            accent-color: #10b981;
+            inline-size: 1.25em;
+            aspect-ratio: 1;
+            margin: 0;
+            cursor: pointer;
+        }
+        .loi-case-checkbox:focus-visible {
+            outline: 2px solid #38bdf8;
+            outline-offset: 2px;
+        }
+        .loi-check-label {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-width: 34px;
+            min-height: 34px;
+            cursor: pointer;
+        }
     </style>
 </head>
 <body>
@@ -1159,6 +1178,8 @@
             <div class="panel-header">
                 <h2>Danh sách dữ liệu lỗi (<span id="loiCountText">0</span> ca)</h2>
                 <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                    <button class="btn btn-success" id="btnLoiResetSql" onclick="generateLoiResetSql()" disabled style="padding:6px 14px; font-size:13px;">📋 Lấy Script Reset ca lỗi (<span id="loiSelectedCaseCount">0</span> ca)</button>
+                    <button class="btn btn-secondary" id="btnLoiClearSelect" onclick="clearLoiSelection()" style="display:none; padding:6px 10px; font-size:12px;">Bỏ chọn</button>
                     <button class="btn btn-secondary" id="btnEnrichMaMay" onclick="enrichMaMayRecords()" style="padding:6px 14px; font-size:13px; background:#0f766e; color:#fff; border-color:#115e59;">🔍 Tra cứu Mã máy SQL</button>
                     <button class="btn btn-danger" onclick="exportLoiData()">Xuất Excel dữ liệu lỗi (4 Sheet)</button>
                     <button class="btn btn-primary" onclick="fetchLoiRecords()" style="padding:6px 14px; font-size:13px;">Tải lại dữ liệu</button>
@@ -1190,6 +1211,11 @@
                 <table class="data-table" id="loiTable">
                     <thead>
                         <tr>
+                            <th style="width:42px; text-align:center;">
+                                <label class="loi-check-label" title="Chọn/bỏ chọn tất cả ca khớp bộ lọc">
+                                    <input type="checkbox" id="loiSelectAll" class="loi-case-checkbox" aria-label="Chọn tất cả ca lỗi theo bộ lọc" onchange="toggleSelectAllLoi(this.checked)">
+                                </label>
+                            </th>
                             <th>STT</th>
                             <th>Mã liên kết</th>
                             <th>Mã y tế</th>
@@ -1211,7 +1237,7 @@
                     </thead>
                     <tbody id="loiBody">
                         <tr>
-                            <td colspan="17" style="text-align:center; padding:30px; color:var(--text-secondary);">
+                            <td colspan="18" style="text-align:center; padding:30px; color:var(--text-secondary);">
                                 Vui lòng chọn khoảng ngày đối soát ở Tab 1 và nhấn Tải lại dữ liệu.
                             </td>
                         </tr>
@@ -3172,25 +3198,157 @@
         }
     }
 
+    const selectedLoiCases = new Map();
+
+    function normalizeLoiCaseKey(maLk) {
+        return String(maLk || '').trim().replace(/_cc/gi, '/CC').toUpperCase();
+    }
+
+    function updateLoiSelectionUI() {
+        const countEl = document.getElementById('loiSelectedCaseCount');
+        const btnReset = document.getElementById('btnLoiResetSql');
+        const btnClear = document.getElementById('btnLoiClearSelect');
+        const selectAllEl = document.getElementById('loiSelectAll');
+
+        const selectedCount = selectedLoiCases.size;
+        if (countEl) countEl.innerText = selectedCount;
+        if (btnReset) btnReset.disabled = (selectedCount === 0);
+        if (btnClear) btnClear.style.display = (selectedCount > 0) ? 'inline-block' : 'none';
+
+        if (selectAllEl) {
+            const uniqueFilteredKeys = new Set();
+            (loiPagination.filtered || []).forEach(r => {
+                const k = normalizeLoiCaseKey(r.ma_lk);
+                if (k) uniqueFilteredKeys.add(k);
+            });
+            if (uniqueFilteredKeys.size === 0) {
+                selectAllEl.disabled = true;
+                selectAllEl.checked = false;
+                selectAllEl.indeterminate = false;
+            } else {
+                selectAllEl.disabled = false;
+                let matchedCount = 0;
+                uniqueFilteredKeys.forEach(k => {
+                    if (selectedLoiCases.has(k)) matchedCount++;
+                });
+                selectAllEl.checked = (matchedCount === uniqueFilteredKeys.size);
+                selectAllEl.indeterminate = (matchedCount > 0 && matchedCount < uniqueFilteredKeys.size);
+            }
+        }
+    }
+
+    function toggleLoiCaseSelection(maLk, loaiCa, isChecked) {
+        const key = normalizeLoiCaseKey(maLk);
+        if (!key) return;
+        if (isChecked) {
+            selectedLoiCases.set(key, { ma_lk: key, loai_ca: loaiCa || '' });
+        } else {
+            selectedLoiCases.delete(key);
+        }
+        document.querySelectorAll('#loiBody .loi-row-checkbox').forEach(cb => {
+            if (cb.dataset.caseKey === key) {
+                cb.checked = isChecked;
+            }
+        });
+        updateLoiSelectionUI();
+    }
+
+    function toggleSelectAllLoi(isChecked) {
+        const filteredRows = loiPagination.filtered || [];
+        filteredRows.forEach(r => {
+            const key = normalizeLoiCaseKey(r.ma_lk);
+            if (!key) return;
+            if (isChecked) {
+                selectedLoiCases.set(key, { ma_lk: key, loai_ca: r.loai_ca || '' });
+            } else {
+                selectedLoiCases.delete(key);
+            }
+        });
+        document.querySelectorAll('#loiBody .loi-row-checkbox').forEach(cb => {
+            const key = cb.dataset.caseKey || '';
+            cb.checked = selectedLoiCases.has(key);
+        });
+        updateLoiSelectionUI();
+    }
+
+    function clearLoiSelection() {
+        selectedLoiCases.clear();
+        document.querySelectorAll('#loiBody .loi-row-checkbox').forEach(cb => {
+            cb.checked = false;
+        });
+        updateLoiSelectionUI();
+    }
+
+    async function generateLoiResetSql() {
+        if (selectedLoiCases.size === 0) {
+            showAdminToast("Vui lòng tích chọn ít nhất 1 ca lỗi để lấy script reset.", "warning", 2200);
+            return;
+        }
+        const btn = document.getElementById('btnLoiResetSql');
+        if (btn) btn.disabled = true;
+        try {
+            const items = Array.from(selectedLoiCases.values());
+            const res = await fetch('/api/records/admin/loi/reset-sql', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ items })
+            });
+            const data = await res.json();
+            if (res.ok && data.success) {
+                const ntCount = data.ngoai_tru_count || 0;
+                const noiCount = data.noi_tru_count || 0;
+                const total = data.total_cases || (ntCount + noiCount);
+                const detailParts = [];
+                if (ntCount > 0) detailParts.push(`Ngoại trú: ${ntCount}`);
+                if (noiCount > 0) detailParts.push(`Nội trú: ${noiCount}`);
+                const title = `Script Reset cờ xuất ca lỗi (${total} ca${detailParts.length ? ' — ' + detailParts.join(', ') : ''})`;
+                openHisUnlockModal(data.sql_command || '', title);
+            } else {
+                showAdminToast(data.detail || 'Không thể sinh script reset cho các ca đã chọn.', 'error', 2600);
+            }
+        } catch (e) {
+            showAdminToast('Lỗi kết nối khi sinh script reset: ' + e.message, 'error', 2600);
+        } finally {
+            updateLoiSelectionUI();
+        }
+    }
+
     // Fetch Loi Records (Tab 3)
     async function fetchLoiRecords() {
         const fromDate = document.getElementById('sync_from').value;
         const toDate = document.getElementById('sync_to').value;
         if (!fromDate || !toDate) {
             const tbody = document.getElementById('loiBody');
-            tbody.innerHTML = '<tr><td colspan="17" style="text-align:center; padding:30px; color:var(--text-secondary);">Vui lòng chọn khoảng ngày đối soát ở Tab 1 và nhấn Tải lại dữ liệu.</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="18" style="text-align:center; padding:30px; color:var(--text-secondary);">Vui lòng chọn khoảng ngày đối soát ở Tab 1 và nhấn Tải lại dữ liệu.</td></tr>';
+            updateLoiSelectionUI();
             return;
         }
 
         const url = `/api/records/admin/loi?from_date=${fromDate.replace(/-/g, '')}&to_date=${toDate.replace(/-/g, '')}`;
         const tbody = document.getElementById('loiBody');
-        tbody.innerHTML = '<tr><td colspan="17" style="text-align:center; padding:30px; color:var(--text-secondary);">Đang tải danh sách dữ liệu lỗi...</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="18" style="text-align:center; padding:30px; color:var(--text-secondary);">Đang tải danh sách dữ liệu lỗi...</td></tr>';
 
         try {
             const res = await fetch(url);
             if (res.ok) {
                 const data = await res.json();
                 allLoiRecords = data;
+
+                // Làm sạch danh sách đã tick nhưng vẫn giữ các ca còn trong đợt tải mới
+                const validLoaisByKey = new Map();
+                data.forEach(r => {
+                    const k = normalizeLoiCaseKey(r.ma_lk);
+                    if (k && !validLoaisByKey.has(k)) {
+                        validLoaisByKey.set(k, r.loai_ca || '');
+                    }
+                });
+                Array.from(selectedLoiCases.keys()).forEach(k => {
+                    if (!validLoaisByKey.has(k)) {
+                        selectedLoiCases.delete(k);
+                    } else {
+                        selectedLoiCases.set(k, { ma_lk: k, loai_ca: validLoaisByKey.get(k) });
+                    }
+                });
                 
                 // Populate departments & executing departments dropdowns dynamically
                 const depts = new Set();
@@ -3244,11 +3402,11 @@
                 } catch (jsonErr) {
                     detail = text || detail;
                 }
-                tbody.innerHTML = `<tr><td colspan="17" style="text-align:center; padding:30px; color:var(--danger);">Lỗi: ${detail}</td></tr>`;
+                tbody.innerHTML = `<tr><td colspan="18" style="text-align:center; padding:30px; color:var(--danger);">Lỗi: ${detail}</td></tr>`;
             }
         } catch (e) {
             console.error("Lỗi fetchLoiRecords:", e);
-            tbody.innerHTML = `<tr><td colspan="17" style="text-align:center; padding:30px; color:var(--danger);">Lỗi kết nối LAN: ${e.message}</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="18" style="text-align:center; padding:30px; color:var(--danger);">Lỗi kết nối LAN: ${e.message}</td></tr>`;
         }
     }
 
@@ -3348,7 +3506,8 @@
         const tbody = document.getElementById('loiBody');
         tbody.innerHTML = '';
         if (pageData.length === 0) {
-            tbody.innerHTML = '<tr><td colspan="17" style="text-align:center; padding:30px; color:var(--text-secondary);">Không có hồ sơ lỗi nào phù hợp với bộ lọc.</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="18" style="text-align:center; padding:30px; color:var(--text-secondary);">Không có hồ sơ lỗi nào phù hợp với bộ lọc.</td></tr>';
+            updateLoiSelectionUI();
             return;
         }
 
@@ -3359,6 +3518,7 @@
             if (warnClass) {
                 tr.className = warnClass;
             }
+            const caseKey = normalizeLoiCaseKey(r.ma_lk);
             
             let formattedDate = '';
             if (r.ngay_ra_vien) {
@@ -3413,8 +3573,25 @@
                     <button class="btn btn-secondary" style="padding:4px 8px; font-size:12px; margin-left:4px;" onclick="showHistoryModal('${r.ma_lk}')">Lịch sử</button>
                 </td>
             `;
+
+            const checkTd = document.createElement('td');
+            checkTd.style.textAlign = 'center';
+            const checkLabel = document.createElement('label');
+            checkLabel.className = 'loi-check-label';
+            const checkInput = document.createElement('input');
+            checkInput.type = 'checkbox';
+            checkInput.className = 'loi-case-checkbox loi-row-checkbox';
+            checkInput.dataset.caseKey = caseKey;
+            checkInput.checked = selectedLoiCases.has(caseKey);
+            checkInput.setAttribute('aria-label', `Chọn ca ${r.ma_lk || ''}`);
+            checkInput.addEventListener('change', () => toggleLoiCaseSelection(r.ma_lk, r.loai_ca, checkInput.checked));
+            checkLabel.appendChild(checkInput);
+            checkTd.appendChild(checkLabel);
+            tr.prepend(checkTd);
+
             tbody.appendChild(tr);
         });
+        updateLoiSelectionUI();
     }
 
     // ========== PHÂN TRANG TAB FAIL (TAB 2) ==========

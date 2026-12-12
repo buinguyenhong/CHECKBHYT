@@ -19,6 +19,7 @@ Tài liệu này mô tả chi tiết yêu cầu kỹ thuật, kiến trúc độ
 *   **Cơ chế kích hoạt:** Kích hoạt kiểm tra cho các hồ sơ **chưa gửi thành công lên cổng** từ đợt đối soát hiện tại hoặc theo khoảng ngày (áp dụng bộ lọc `or_(Record.status != 'RESOLVED', Record.status.is_(None))`).
 *   **Cơ chế đầu ra:** Hiển thị trên giao diện Tab 9 mới, tra cứu chi tiết vi phạm từng hồ sơ, xuất báo cáo Excel (`report_exporter.py`).
 *   **Bảo vệ hủy tiến trình:** Quản lý `CURRENT_VALIDATION_PROGRESS` qua cơ chế in-place dictionary, bảo đảm trạng thái `CANCELLED` không bị ghi đè thành `COMPLETED`.
+*   **Tách biệt an toàn:** Mọi thao tác tại Tab 9 đều chỉ đọc XML; riêng việc sinh script SQL reset cờ xuất cho ca lỗi thực hiện thủ công tại Tab 3 (`POST /api/records/admin/loi/reset-sql`) cũng cam kết chỉ đọc hoàn toàn và chỉ trả về chuỗi SQL để IT copy; còn dữ liệu đầu vào `listbh.xlsx` / `HoSoLoiChiTiet.xlsx` từ Luồng B/C RPA được kiểm tra chữ ký `.xlsx` và đối chiếu Pager trước khi lưu.
 
 ---
 
@@ -55,7 +56,7 @@ sequenceDiagram
 ## 📋 3. Nguồn dữ liệu XML từ CSDL Bệnh Viện (CV 130)
 
 Hệ thống truy vấn trực tiếp từ CSDL `eHospital_ThienHanh_XML` trên SQL Server `thsrvsql01` theo mã nghiệp vụ `MA_LK`:
-*   **Các cột khóa liên kết ghi nhận trong metadata:** `BenhAn_Id`, `TiepNhan_Id`, `BenhNhan_Id`, `XacNhanChiPhi_Id`, `MA_LK`. Toàn bộ 15 bảng XML con đều mang khóa ngoại nghiệp vụ là `MA_LK`. Đối với các hồ sơ cấp cứu nội trú có hậu tố `_CC`, `XmlSourceAdapter` tự động chuyển đổi sang `/CC` bằng `to_sql_ma_lk()` trước khi truy vấn SQL Server và ánh xạ 2 chiều về khóa gốc ban đầu (tuyệt đối không tìm kiếm kiểu cắt bỏ hậu tố).
+*   **Các cột khóa liên kết ghi nhận trong metadata:** `BenhAn_Id`, `TiepNhan_Id`, `BenhNhan_Id`, `XacNhanChiPhi_Id`, `MA_LK`. Toàn bộ 15 bảng XML con đều mang khóa ngoại nghiệp vụ là `MA_LK`. Đối với các hồ sơ cấp cứu nội trú có hậu tố `_CC`, `XmlSourceAdapter` của Tab 9 (`eHospital_ThienHanh_XML`) tự động chuyển đổi sang `/CC` bằng `to_sql_ma_lk()` trước khi truy vấn SQL Server và ánh xạ 2 chiều về khóa gốc ban đầu (tuyệt đối không tìm kiếm kiểu cắt bỏ hậu tố). *(Lưu ý phân biệt: module tra cứu `MA_MAY` trên `dbo.XML3_CV130` thuộc CSDL HIS `eHospital_ThienHanh` trong `web_app/services/ma_may_lookup_service.py` sử dụng `_expand_xml_ma_lk_variants()` để truy vấn cả dạng `_CC` và `/CC`).*
 *   **Danh sách đủ 15 bảng XML theo Quyết định 4750 / CV 130:**
     *   **XML1_CV130 (Bảng 1):** Chỉ tiêu tổng hợp khám bệnh, chữa bệnh (Hành chính, loại KCB, tổng chi, viện phí, BHTT chi trả).
     *   **XML2_CV130 (Bảng 2):** Chỉ tiêu chi tiết thuốc thanh toán BHYT (Số lượng, đơn giá, tỷ lệ thanh toán, thành tiền).

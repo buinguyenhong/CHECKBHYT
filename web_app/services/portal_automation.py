@@ -211,6 +211,73 @@ def find_listbh_key_col_safe(df: pd.DataFrame) -> Optional[str]:
         return None
 
 
+def resolve_target_month_year(
+    thang: Optional[Union[int, str]] = None,
+    nam: Optional[Union[int, str]] = None,
+    now: Optional[datetime.datetime] = None,
+) -> Tuple[str, str]:
+    """
+    Chuẩn hóa (tháng, năm) quyết toán cho Luồng B.
+    - Tháng: 1..12 (mặc định tháng hiện tại).
+    - Nếu 'nam' không truyền và tháng chọn > tháng hiện tại (ví dụ tháng 1 tải tháng 12) -> tự lùi năm trước.
+    """
+    ref = now or datetime.datetime.now()
+    if thang is not None and str(thang).strip().isdigit() and 1 <= int(str(thang).strip()) <= 12:
+        m_int = int(str(thang).strip())
+    else:
+        m_int = ref.month
+
+    if nam is not None and str(nam).strip().isdigit() and 2020 <= int(str(nam).strip()) <= 2100:
+        y_int = int(str(nam).strip())
+    else:
+        y_int = ref.year - 1 if m_int > ref.month else ref.year
+
+    return str(m_int), str(y_int)
+
+
+def is_valid_xlsx_bytes(data: bytes) -> bool:
+    """Kiểm tra signature PK ZIP của tệp .xlsx hợp lệ (tránh HTML báo lỗi/hết phiên)."""
+    return bool(data) and len(data) >= 100 and data[:4] == b"PK\x03\x04"
+
+
+def validate_listbh_excel_file(
+    file_path: str,
+    status_label: str,
+    expected_total: Optional[int] = None,
+    allow_empty: bool = False,
+) -> Tuple[pd.DataFrame, int]:
+    """
+    Kiểm tra tính toàn vẹn của tệp Excel tải về ở Luồng B trước khi ghi đè listbh.xlsx:
+    - Tệp tồn tại, đúng signature ZIP/XLSX, đọc được bằng openpyxl/pandas.
+    - Chứa cột khóa chính MA_LK / Mã liên kết.
+    - Không rỗng bất thường khi Cổng báo tổng số dòng > 0.
+    """
+    if not file_path or not os.path.exists(file_path):
+        raise ValueError(f"Tệp '{status_label}' không tồn tại sau khi tải.")
+    if os.path.getsize(file_path) < 100:
+        raise ValueError(f"Tệp '{status_label}' có dung lượng quá nhỏ/rỗng.")
+
+    with open(file_path, "rb") as f:
+        head = f.read(4)
+    if head != b"PK\x03\x04":
+        raise ValueError(f"Tệp '{status_label}' không đúng định dạng .xlsx (có thể Cổng trả về trang HTML lỗi).")
+
+    df = read_excel_preserving_ma_lk_safe(file_path)
+    key_col = find_listbh_key_col_safe(df)
+    if not key_col:
+        raise ValueError(f"Tệp '{status_label}' thiếu cột 'Mã liên kết' / 'MA_LK'. Cột hiện có: {list(df.columns)}")
+
+    n = len(df)
+    if expected_total is not None and expected_total > 0 and n == 0:
+        raise ValueError(
+            f"Cổng BHYT báo '{status_label}' có {expected_total} hồ sơ nhưng tệp tải về chỉ có 0 dòng."
+        )
+    if not allow_empty and expected_total is None and n == 0:
+        raise ValueError(f"Tệp '{status_label}' tải về có 0 dòng (nghi xuất trước khi lưới nạp xong).")
+
+    return df, n
+
+
 def launch_native_browser(playwright_instance, headless: bool = False):
     """
     Khởi chạy Google Chrome hoặc Microsoft Edge có sẵn trên Windows.
@@ -638,6 +705,238 @@ class PortalAutomationService:
             log_func(f"⚠️ Cảnh báo: Đã chờ tối đa {int(timeout_ms/1000)}s. Tiếp tục các thao tác...")
         return False
 
+    def _get_grid_pager_info(self, page, grid_name: str) -> Dict[str, Any]:
+        """Đọc thông tin trang hiện tại, tổng số trang và tổng số dòng trên Pager DevExpress."""
+        try:
+            info = page.evaluate("""(gName) => {
+                const res = {
+                    current_page: null,
+                    total_pages: null,
+                    total_items: null,
+                    visible_rows: null,
+                    is_empty: false,
+                    summary_text: ''
+                };
+                try {
+                    const grid = window[gName] || (window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection().GetByName(gName) : null);
+                    if (grid && typeof grid.GetVisibleRowsOnPage === 'function') {
+                        res.visible_rows = grid.GetVisibleRowsOnPage();
+                    }
+                    const pager = document.getElementById(gName + '_DXPagerBottom');
+                    if (pager) {
+                        const sumEl = pager.querySelector('.dxp-summary') || pager;
+                        const txt = (sumEl.innerText || sumEl.textContent || '').replace(/\\s+/g, ' ').trim();
+                        res.summary_text = txt;
+                        // Ví dụ: "Page 1 of 12 (1154 items)" hoặc "Trang 1 / 12 (1.154 mục)"
+                        const mPage = txt.match(/(?:Page|Trang)\\s+(\\d+)\\s*(?:of|\\/)\\s*(\\d+)/i);
+                        if (mPage) {
+                            res.current_page = parseInt(mPage[1], 10);
+                            res.total_pages = parseInt(mPage[2], 10);
+                        }
+                        const mItems = txt.match(/\\(([\\d\\.,]+)\\s*(?:items|mục|bản ghi|hồ sơ)?\\)/i);
+                        if (mItems) {
+                            const digits = mItems[1].replace(/[^\\d]/g, '');
+                            if (digits) res.total_items = parseInt(digits, 10);
+                        }
+                    }
+                    const emptyRow = document.querySelector('#' + gName + ' .dxgvEmptyDataRow_EIS, #' + gName + ' .dxgvEmptyDataRow');
+                    if (emptyRow && emptyRow.offsetParent !== null) {
+                        res.is_empty = true;
+                        if (res.total_items === null) res.total_items = 0;
+                    } else if (res.visible_rows === 0 && res.total_items === 0) {
+                        res.is_empty = true;
+                    }
+                } catch (e) {}
+                return res;
+            }""", grid_name)
+            return info if isinstance(info, dict) else {"current_page": None, "total_pages": None, "total_items": None, "visible_rows": None, "is_empty": False, "summary_text": ""}
+        except Exception:
+            return {"current_page": None, "total_pages": None, "total_items": None, "visible_rows": None, "is_empty": False, "summary_text": ""}
+
+    def _wait_for_grid_callback_cycle(
+        self,
+        page,
+        grid_name: str,
+        trigger_fn: Callable[[], None],
+        timeout_ms: int = 1200000,
+        log_func: Optional[Callable[[str], None]] = None,
+    ) -> bool:
+        """
+        Gắn hook BeginCallback/EndCallback vào DevExpress Grid trước khi kích hoạt thao tác,
+        chờ tối đa 5s cho callback bắt đầu (tránh cuộc đua với 1s sleep cố định), sau đó chờ tới khi EndCallback hoàn tất.
+        """
+        pre_info = self._get_grid_pager_info(page, grid_name)
+        pre_summary = pre_info.get("summary_text", "")
+        hook_installed = False
+
+        try:
+            hook_installed = bool(page.evaluate("""(gName) => {
+                try {
+                    const grid = window[gName] || (window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection().GetByName(gName) : null);
+                    window['__cbStarted_' + gName] = false;
+                    window['__cbDone_' + gName] = false;
+                    if (!grid) return false;
+                    const onBegin = () => { window['__cbStarted_' + gName] = true; window['__cbDone_' + gName] = false; };
+                    const onEnd = () => { window['__cbDone_' + gName] = true; };
+                    window['__cbBeginFn_' + gName] = onBegin;
+                    window['__cbEndFn_' + gName] = onEnd;
+                    if (grid.BeginCallback && typeof grid.BeginCallback.AddHandler === 'function') {
+                        grid.BeginCallback.AddHandler(onBegin);
+                    }
+                    if (grid.EndCallback && typeof grid.EndCallback.AddHandler === 'function') {
+                        grid.EndCallback.AddHandler(onEnd);
+                        return true;
+                    }
+                } catch (e) {}
+                return false;
+            }""", grid_name))
+        except Exception:
+            hook_installed = False
+
+        try:
+            trigger_fn()
+
+            # Chờ tối đa 5.0s xem callback/loading có thực sự khởi phát không
+            wait_start = time.time()
+            detected_activity = False
+            while time.time() - wait_start < 5.0:
+                if self.stop_requested:
+                    return False
+                try:
+                    state = page.evaluate("""({gName, prevSum}) => {
+                        const grid = window[gName] || (window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection().GetByName(gName) : null);
+                        const inCb = Boolean(grid && typeof grid.InCallback === 'function' && grid.InCallback());
+                        const started = Boolean(window['__cbStarted_' + gName]);
+                        const done = Boolean(window['__cbDone_' + gName]);
+                        const lp = document.getElementById(gName + '_LP') || document.getElementById('_Loading');
+                        const lpVis = Boolean(lp && window.getComputedStyle(lp).display !== 'none' && lp.offsetParent !== null);
+                        const pager = document.getElementById(gName + '_DXPagerBottom');
+                        const sumTxt = pager ? ((pager.querySelector('.dxp-summary') || pager).innerText || '').replace(/\\s+/g, ' ').trim() : '';
+                        const sumChanged = Boolean(prevSum && sumTxt && sumTxt !== prevSum);
+                        return { inCb, started, done, lpVis, sumChanged };
+                    }""", {"gName": grid_name, "prevSum": pre_summary})
+                    if state.get("inCb") or state.get("started") or state.get("done") or state.get("lpVis") or state.get("sumChanged"):
+                        detected_activity = True
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.25)
+
+            if hook_installed and detected_activity:
+                cb_wait_start = time.time()
+                last_cb_log = cb_wait_start
+                while (time.time() - cb_wait_start) * 1000 < timeout_ms:
+                    if self.stop_requested:
+                        return False
+                    try:
+                        status_cb = page.evaluate("""(gName) => {
+                            const grid = window[gName] || (window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection().GetByName(gName) : null);
+                            const inCb = Boolean(grid && typeof grid.InCallback === 'function' && grid.InCallback());
+                            const done = Boolean(window['__cbDone_' + gName]);
+                            return { done, inCb };
+                        }""", grid_name)
+                        if status_cb.get("done") and not status_cb.get("inCb"):
+                            break
+                    except Exception:
+                        break
+                    if time.time() - last_cb_log >= 15:
+                        elapsed = int(time.time() - cb_wait_start)
+                        if log_func:
+                            log_func(f"⏳ Đang chờ Cổng BHYT hoàn tất callback dữ liệu... ({elapsed}s)")
+                        last_cb_log = time.time()
+                    time.sleep(0.4)
+
+            return self._wait_for_grid_ready(page, timeout_ms=timeout_ms, log_func=log_func)
+        finally:
+            try:
+                page.evaluate("""(gName) => {
+                    try {
+                        const grid = window[gName] || (window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection().GetByName(gName) : null);
+                        if (grid && grid.BeginCallback && typeof grid.BeginCallback.RemoveHandler === 'function' && window['__cbBeginFn_' + gName]) {
+                            grid.BeginCallback.RemoveHandler(window['__cbBeginFn_' + gName]);
+                        }
+                        if (grid && grid.EndCallback && typeof grid.EndCallback.RemoveHandler === 'function' && window['__cbEndFn_' + gName]) {
+                            grid.EndCallback.RemoveHandler(window['__cbEndFn_' + gName]);
+                        }
+                    } catch (e) {}
+                }""", grid_name)
+            except Exception:
+                pass
+
+    def _goto_next_grid_page(
+        self,
+        page,
+        grid_name: str,
+        next_page_num: int,
+        log_func: Optional[Callable[[str], None]] = None,
+    ) -> bool:
+        """
+        Chuyển sang trang tiếp theo trên DevExpress Grid (hỗ trợ vượt quá trang 10):
+        1. DevExpress API GotoPage(next_page_num - 1).
+        2. Fallback click số trang trên thanh phân trang (.dxp-num).
+        3. Fallback click nút Next (PBN / img alt*='Next').
+        """
+        pager_info = self._get_grid_pager_info(page, grid_name)
+        pre_page = pager_info.get("current_page")
+        total_pages = pager_info.get("total_pages")
+        if total_pages is not None and next_page_num > total_pages:
+            return False
+
+        target_idx = next_page_num - 1
+
+        # Cách 1: DevExpress Client API GotoPage (0-based)
+        api_available = False
+        try:
+            api_available = bool(page.evaluate("""(gName) => {
+                const grid = window[gName] || (window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection().GetByName(gName) : null);
+                return Boolean(grid && typeof grid.GotoPage === 'function');
+            }""", grid_name))
+        except Exception:
+            api_available = False
+
+        if api_available:
+            def _trigger_goto():
+                page.evaluate("""({gName, idx}) => {
+                    const grid = window[gName] || (window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection().GetByName(gName) : null);
+                    if (grid && typeof grid.GotoPage === 'function') grid.GotoPage(idx);
+                }""", {"gName": grid_name, "idx": target_idx})
+
+            self._wait_for_grid_callback_cycle(page, grid_name, _trigger_goto, timeout_ms=600000, log_func=log_func)
+            after_info = self._get_grid_pager_info(page, grid_name)
+            after_page = after_info.get("current_page")
+            if after_page is None or after_page >= next_page_num or (pre_page is not None and after_page > pre_page):
+                return True
+
+        # Cách 2: Click số trang trên Pager
+        pager = page.locator(f"#{grid_name}_DXPagerBottom")
+        num_btn = pager.locator(".dxp-num").filter(has_text=re.compile(rf"^{next_page_num}$"))
+        if num_btn.count() > 0:
+            self._wait_for_grid_callback_cycle(
+                page,
+                grid_name,
+                lambda: num_btn.first.click(force=True),
+                timeout_ms=600000,
+                log_func=log_func,
+            )
+            return True
+
+        # Cách 3: Click nút Next trên Pager (không bị disable)
+        next_arrow = pager.locator("a.dxp-button:not(.dxp-disabledButton):has(img[alt*='Next']), a.dxp-button[onclick*='PBN']:not(.dxp-disabledButton)")
+        if next_arrow.count() > 0:
+            self._wait_for_grid_callback_cycle(
+                page,
+                grid_name,
+                lambda: next_arrow.first.click(force=True),
+                timeout_ms=600000,
+                log_func=log_func,
+            )
+            after_info = self._get_grid_pager_info(page, grid_name)
+            after_page = after_info.get("current_page")
+            if pre_page is None or after_page is None or after_page > pre_page:
+                return True
+
+        return False
+
     def _extract_records_from_grid(self, page) -> List[Dict[str, Any]]:
         """
         Quét toàn bộ danh sách mã giao dịch (maGD) và STT trên bảng hiện tại.
@@ -744,25 +1043,34 @@ class PortalAutomationService:
         file_name = f"STT_{str(stt).zfill(4)}_{ma_gd}.xlsx"
         file_path = os.path.join(save_dir, file_name)
 
-        # Nếu file đã có và dung lượng hợp lệ (> 1KB) thì bỏ qua
+        # Nếu file đã có và dung lượng hợp lệ + đúng định dạng .xlsx thì bỏ qua
         if os.path.exists(file_path) and os.path.getsize(file_path) > 1024:
-            log(f"✅ [STT {stt}] Đã có sẵn file: {file_name}, bỏ qua không tải lại.")
-            return file_path
+            try:
+                with open(file_path, "rb") as existing_f:
+                    if is_valid_xlsx_bytes(existing_f.read(4) + b"\x00" * 100):
+                        log(f"✅ [STT {stt}] Đã có sẵn file: {file_name}, bỏ qua không tải lại.")
+                        return file_path
+            except Exception:
+                pass
 
         for attempt in range(1, max_retries + 1):
+            tmp_path = f"{file_path}.{os.getpid()}.tmp"
             try:
                 log(f"⚡ [STT {stt}] Đang tải hồ sơ {ma_gd} (Lần {attempt})...")
                 response = page.request.get(download_url, timeout=60000)
-                
+
                 if not response.ok:
                     raise Exception(f"HTTP Status {response.status}: {response.status_text}")
 
                 body = response.body()
                 if not body or len(body) < 500:
                     raise Exception(f"Dữ liệu tải về quá nhỏ ({len(body) if body else 0} bytes), có thể do phiên hết hạn.")
+                if not is_valid_xlsx_bytes(body):
+                    raise Exception("Dữ liệu trả về không phải tệp .xlsx hợp lệ (nghi trang HTML lỗi hoặc phiên bị ngắt).")
 
-                with open(file_path, "wb") as f:
+                with open(tmp_path, "wb") as f:
                     f.write(body)
+                os.replace(tmp_path, file_path)
 
                 kb_size = round(len(body) / 1024, 1)
                 log(f"✅ [STT {stt}] Tải thành công ({kb_size} KB) -> {file_name}")
@@ -774,6 +1082,12 @@ class PortalAutomationService:
                 else:
                     log(f"❌ [STT {stt}] Thất bại sau {max_retries} lần thử: {ma_gd}")
                     return None
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except Exception:
+                        pass
 
     def merge_excel_files(
         self,
@@ -811,12 +1125,15 @@ class PortalAutomationService:
                 "total_records": 0,
                 "unique_records": 0,
                 "duplicates_removed": 0,
+                "failed_files": [],
+                "failed_file_count": 0,
                 "output_path": output_file_path
             }
 
         log(f"📊 Bắt đầu quét {len(files)} file Excel để gộp và khử trùng dữ liệu...")
 
         all_dfs = []
+        failed_files = []
         total_data_rows = 0
 
         for i, file_p in enumerate(files):
@@ -828,7 +1145,9 @@ class PortalAutomationService:
                 if (i + 1) % 15 == 0 or i == len(files) - 1:
                     log(f"  -> Đang đọc file {i + 1}/{len(files)} ({os.path.basename(file_p)})...")
             except Exception as e:
-                log(f"⚠️ Không thể đọc file {os.path.basename(file_p)}: {e}")
+                fname_err = os.path.basename(file_p)
+                failed_files.append(fname_err)
+                log(f"⚠️ Không thể đọc file {fname_err}: {e}")
 
         if not all_dfs:
             empty_df = pd.DataFrame(columns=["MA_LK", "MALOI", "MOTALOI", "Ngày ra", "Tên bệnh nhân", "Mã thẻ"])
@@ -838,6 +1157,8 @@ class PortalAutomationService:
                 "total_records": 0,
                 "unique_records": 0,
                 "duplicates_removed": 0,
+                "failed_files": failed_files,
+                "failed_file_count": len(failed_files),
                 "output_path": output_file_path
             }
 
@@ -849,12 +1170,37 @@ class PortalAutomationService:
                 combined_df[col] = combined_df[col].map(normalize_ma_lk_cc)
 
         # Khử trùng lặp theo nội dung lỗi (loại trừ cột STT, TT, MA_GD để tránh lặp khi gửi nhiều lần)
+        # Chuẩn hóa khoảng trắng và hoa/thường trên cột tạm để bắt sạch dòng trùng nhưng vẫn giữ nguyên giá trị hiển thị gốc
         ignore_dedup = {"STT", "TT", "MA_GD", "MÃ GD", "MAGD"}
         subset_cols = [c for c in combined_df.columns if str(c).strip().upper() not in ignore_dedup]
         if not subset_cols:
             subset_cols = list(combined_df.columns)
 
-        unique_df = combined_df.drop_duplicates(subset=subset_cols, keep='first').reset_index(drop=True)
+        upper_cols = {"MA_LK", "MÃ LIÊN KẾT", "MÃ_LK", "MA LK", "SO_SERI", "MALOI", "MÃ LỖI", "MA LOI"}
+        lower_cols = {"MOTALOI", "MÔ TẢ LỖI", "MO TA LOI", "NỘI DUNG LỖI", "NOI DUNG LOI"}
+        tmp_dedup_cols = []
+        for idx_c, col in enumerate(subset_cols):
+            tmp_col = f"__dedup_tmp_{idx_c}"
+            col_up = str(col).strip().upper()
+
+            def _norm_dedup_cell(v, _up=col_up in upper_cols, _lo=col_up in lower_cols):
+                if v is None or (isinstance(v, float) and pd.isna(v)) or pd.isna(v):
+                    return ""
+                s = re.sub(r"\s+", " ", str(v)).strip()
+                if _up:
+                    return s.upper()
+                if _lo:
+                    return s.lower()
+                return s
+
+            combined_df[tmp_col] = combined_df[col].map(_norm_dedup_cell)
+            tmp_dedup_cols.append(tmp_col)
+
+        unique_df = (
+            combined_df.drop_duplicates(subset=tmp_dedup_cols, keep='first')
+            .drop(columns=tmp_dedup_cols)
+            .reset_index(drop=True)
+        )
         unique_data_rows = len(unique_df)
         duplicates_removed = total_data_rows - unique_data_rows
 
@@ -873,6 +1219,8 @@ class PortalAutomationService:
             "total_records": total_data_rows,
             "unique_records": unique_data_rows,
             "duplicates_removed": duplicates_removed,
+            "failed_files": failed_files,
+            "failed_file_count": len(failed_files),
             "output_path": output_file_path
         }
 
@@ -988,60 +1336,86 @@ class PortalAutomationService:
 
                 # Bấm nút "Tìm kiếm"
                 log("🔍 Bấm nút 'Tìm kiếm' và chờ máy chủ phản hồi (tối đa 10 phút)...")
-                search_btn = page.locator("span").filter(has_text=re.compile(r"^Tìm kiếm$")).first
-                if search_btn.is_visible(timeout=3000):
-                    search_btn.click(force=True)
-                else:
-                    page.evaluate("if (window.btnTimKiem && typeof window.btnTimKiem.DoClick === 'function') window.btnTimKiem.DoClick();")
+                def _trigger_flow_c_search():
+                    search_btn = page.locator("span").filter(has_text=re.compile(r"^Tìm kiếm$")).first
+                    if search_btn.is_visible(timeout=3000):
+                        search_btn.click(force=True)
+                    else:
+                        page.evaluate("if (window.btnTimKiem && typeof window.btnTimKiem.DoClick === 'function') window.btnTimKiem.DoClick();")
 
-                self._wait_for_grid_ready(page, timeout_ms=600000, log_func=log)
+                self._wait_for_grid_callback_cycle(page, "gvDSKetQuaGuiHoso", _trigger_flow_c_search, timeout_ms=600000, log_func=log)
                 log("✅ Bảng dữ liệu đã nạp xong theo ngày Today!")
 
                 # 4. Lọc Cột 5 (Lỗi = 1)
                 if filter_col5:
                     log(f"🔎 Nhập bộ lọc Cột 5 = '{filter_col5}'...")
-                    col5_inp = page.locator("#gvDSKetQuaGuiHoso_DXFREditorcol5_I")
-                    if col5_inp.is_visible(timeout=5000):
-                        col5_inp.click()
-                        col5_inp.fill(filter_col5)
-                        col5_inp.press("Enter")
-                    else:
-                        page.evaluate(f"if (window.gvDSKetQuaGuiHoso) window.gvDSKetQuaGuiHoso.AutoFilterByColumn(5, '{filter_col5}');")
-                    self._wait_for_grid_ready(page, timeout_ms=600000, log_func=log)
+                    def _trigger_col5_filter():
+                        col5_inp = page.locator("#gvDSKetQuaGuiHoso_DXFREditorcol5_I")
+                        if col5_inp.is_visible(timeout=5000):
+                            col5_inp.click()
+                            col5_inp.fill(filter_col5)
+                            col5_inp.press("Enter")
+                        else:
+                            page.evaluate(f"if (window.gvDSKetQuaGuiHoso) window.gvDSKetQuaGuiHoso.AutoFilterByColumn(5, '{filter_col5}');")
+
+                    self._wait_for_grid_callback_cycle(page, "gvDSKetQuaGuiHoso", _trigger_col5_filter, timeout_ms=600000, log_func=log)
                     log("✅ Lọc Cột 5 hoàn tất!")
 
-                # 5. Chọn Page size = 100
+                # 5. Chọn Page size = 100 (thử tối đa 2 lần để đảm bảo không bị giữ page size mặc định)
                 log("📄 Thiết lập kích thước trang: 100 dòng/trang...")
-                try:
-                    page_size_inp = page.get_by_role("textbox", name="Page size:")
-                    if page_size_inp.is_visible(timeout=2000):
-                        page_size_inp.click()
-                        time.sleep(0.4)
-                        page.get_by_text("100", exact=True).first.click()
-                        self._wait_for_grid_ready(page, timeout_ms=600000, log_func=log)
-                        log("✅ Đã chọn hiển thị 100 dòng/trang!")
-                except Exception:
-                    pass
+                for ps_attempt in range(2):
+                    try:
+                        page_size_inp = page.get_by_role("textbox", name="Page size:")
+                        if page_size_inp.is_visible(timeout=2000):
+                            def _select_ps100():
+                                page_size_inp.click()
+                                time.sleep(0.3)
+                                page.get_by_text("100", exact=True).first.click()
 
-                # 6. Sắp xếp giảm dần theo Thời gian (Click 2 lần header Thời gian)
+                            self._wait_for_grid_callback_cycle(page, "gvDSKetQuaGuiHoso", _select_ps100, timeout_ms=600000, log_func=log)
+                            info_after_ps = self._get_grid_pager_info(page, "gvDSKetQuaGuiHoso")
+                            vis_r = info_after_ps.get("visible_rows")
+                            tot_i = info_after_ps.get("total_items")
+                            if (vis_r is None or tot_i is None) or vis_r >= min(100, tot_i):
+                                log("✅ Đã chọn hiển thị 100 dòng/trang!")
+                                break
+                            elif ps_attempt == 0:
+                                log(f"⚠️ Page size hiện mới hiển thị {vis_r}/{tot_i} dòng, đang chọn lại 100 dòng/trang...")
+                    except Exception:
+                        break
+
+                # 6. Sắp xếp giảm dần theo Thời gian (Click 2 lần header Thời gian theo quy trình chuẩn)
                 log("⏱️ Sắp xếp cột 'Thời gian' (Click 2 lần để mới nhất lên đầu)...")
                 try:
                     thoi_gian_hdr = page.get_by_role("cell", name="Thời gian", exact=True).or_(page.get_by_text("Thời gian", exact=True)).first
                     if thoi_gian_hdr.is_visible(timeout=3000):
-                        thoi_gian_hdr.click(force=True)
-                        self._wait_for_grid_ready(page, timeout_ms=600000, log_func=log)
-                        time.sleep(0.5)
-                        thoi_gian_hdr.click(force=True)
-                        self._wait_for_grid_ready(page, timeout_ms=600000, log_func=log)
+                        self._wait_for_grid_callback_cycle(
+                            page, "gvDSKetQuaGuiHoso", lambda: thoi_gian_hdr.click(force=True), timeout_ms=600000, log_func=log
+                        )
+                        time.sleep(0.4)
+                        self._wait_for_grid_callback_cycle(
+                            page, "gvDSKetQuaGuiHoso", lambda: thoi_gian_hdr.click(force=True), timeout_ms=600000, log_func=log
+                        )
                         log("✅ Bảng đã được sắp xếp giảm dần theo thời gian!")
                 except Exception as s_err:
                     log(f"Lưu ý sắp xếp: {s_err}")
+
+                pager_c_info = self._get_grid_pager_info(page, "gvDSKetQuaGuiHoso")
+                portal_total_items = pager_c_info.get("total_items")
+                if portal_total_items is not None:
+                    log(f"📊 Cổng BHYT báo tổng cộng: {portal_total_items} gói lỗi ({pager_c_info.get('total_pages') or '?'} trang).")
+                    if portal_total_items > to_stt:
+                        log(f"⚠️ LƯU Ý: Cổng có {portal_total_items} gói lỗi nhưng bạn đang đặt giới hạn Đến STT = {to_stt}. Nếu muốn lấy đủ toàn bộ, hãy tăng giá trị 'Đến STT'.")
 
                 # 7. VÒNG LẶP DUYỆT VÀ TẢI THEO DẢI STT BẰNG DIRECT URL
                 log(f"🎯 BẮT ĐẦU TẢI CÁC HỒ SƠ TỪ STT {from_stt} ĐẾN STT {to_stt} (DIRECT URL DOWNLOAD)...")
                 current_stt = from_stt
                 downloaded_count = 0
                 current_page_num = 1
+                cumulative_offset = 0
+                seen_ma_gd = set()
+                failed_downloads: List[Dict[str, Any]] = []
+                prev_page_sig = None
 
                 while current_stt <= to_stt:
                     if self.stop_requested:
@@ -1058,53 +1432,82 @@ class PortalAutomationService:
                         log("⚠️ Không tìm thấy bản ghi nào trên trang hiện tại. Đã hết dữ liệu.")
                         break
 
+                    page_sig = tuple(r.get("maGD") for r in records[:5])
+                    if prev_page_sig is not None and page_sig == prev_page_sig:
+                        log("⚠️ Trang mới trùng lặp dữ liệu với trang trước (Pager không chuyển trang). Dừng vòng lặp an toàn.")
+                        break
+                    prev_page_sig = page_sig
+
                     log(f"📋 Tìm thấy {len(records)} bản ghi trên Trang {current_page_num}. Đầu trang: STT {records[0].get('stt')} | {records[0].get('maGD')}")
 
                     records_to_dl = [r for r in records if r.get('stt', 0) >= current_stt and r.get('stt', 0) <= to_stt]
 
                     if not records_to_dl:
                         records_to_dl = [
-                            {"stt": (current_page_num - 1) * 100 + (i + 1), "maGD": r.get('maGD')}
+                            {"stt": cumulative_offset + (i + 1), "maGD": r.get('maGD')}
                             for i, r in enumerate(records)
-                            if (current_page_num - 1) * 100 + (i + 1) >= current_stt and (current_page_num - 1) * 100 + (i + 1) <= to_stt
+                            if (cumulative_offset + (i + 1)) >= current_stt and (cumulative_offset + (i + 1)) <= to_stt
                         ]
 
+                    cumulative_offset += len(records)
                     log(f"⚡ Sẽ tải {len(records_to_dl)} bản ghi trên trang này...")
 
                     for rec in records_to_dl:
                         if self.stop_requested:
                             log("🛑 Đã nhận lệnh dừng! Ngừng tải tiếp các bản ghi...")
                             break
+                        ma_gd_val = rec['maGD']
+                        if ma_gd_val in seen_ma_gd:
+                            current_stt = max(current_stt, rec['stt'] + 1)
+                            continue
+                        seen_ma_gd.add(ma_gd_val)
+
                         fp = self._download_direct_record(
                             page=page,
-                            ma_gd=rec['maGD'],
+                            ma_gd=ma_gd_val,
                             stt=rec['stt'],
                             save_dir=self.temp_error_dir,
                             log_func=log
                         )
                         if fp:
                             downloaded_count += 1
-                        current_stt = rec['stt'] + 1
+                        else:
+                            failed_downloads.append({"stt": rec['stt'], "maGD": ma_gd_val})
+                        current_stt = max(current_stt, rec['stt'] + 1)
                         time.sleep(0.2)  # Nghỉ 200ms để server không bị nghẽn
 
                     if self.stop_requested or current_stt > to_stt:
                         if current_stt > to_stt:
-                            log(f"🎉 Đã tải hoàn tất đến STT {to_stt}!")
+                            log(f"🎉 Đã duyệt xong phạm vi đến STT {to_stt}!")
                         break
 
-                    # Chuyển sang trang tiếp theo
+                    # Chuyển sang trang tiếp theo (API GotoPage + Fallback số trang/nút Next)
                     current_page_num += 1
-                    log(f"➡️ Chuyển sang Trang {current_page_num} tại thanh phân trang...")
-                    pager = page.locator("#gvDSKetQuaGuiHoso_DXPagerBottom")
-                    next_page_btn = pager.get_by_text(str(current_page_num), exact=True)
-
-                    if next_page_btn.count() > 0:
-                        next_page_btn.first.click(force=True)
-                        log(f"⏳ Chờ Trang {current_page_num} nạp dữ liệu...")
-                        self._wait_for_grid_ready(page, timeout_ms=600000, log_func=log)
-                    else:
-                        log(f"⚠️ Không tìm thấy nút Trang {current_page_num}. Đã đến trang cuối.")
+                    log(f"➡️ Chuyển sang Trang {current_page_num}...")
+                    moved = self._goto_next_grid_page(page, "gvDSKetQuaGuiHoso", current_page_num, log_func=log)
+                    if not moved:
+                        log(f"⚠️ Không thể chuyển tiếp sang Trang {current_page_num}. Đã đến trang cuối.")
                         break
+
+                still_failed: List[Dict[str, Any]] = []
+                if not self.stop_requested and failed_downloads:
+                    log(f"\n🔁 Phát hiện {len(failed_downloads)} gói lỗi chưa tải được. Đang thử tải bổ sung lượt cuối...")
+                    for f_rec in failed_downloads:
+                        if self.stop_requested:
+                            still_failed.append(f_rec)
+                            continue
+                        fp_retry = self._download_direct_record(
+                            page=page,
+                            ma_gd=f_rec["maGD"],
+                            stt=f_rec["stt"],
+                            save_dir=self.temp_error_dir,
+                            log_func=log,
+                            max_retries=2,
+                        )
+                        if fp_retry:
+                            downloaded_count += 1
+                        else:
+                            still_failed.append(f_rec)
 
                 if self.stop_requested:
                     log(f"🛑 TIẾN TRÌNH LUỒNG C ĐÃ BỊ DỪNG LẠI THEO YÊU CẦU! Đã tải {downloaded_count} gói lỗi.")
@@ -1114,7 +1517,7 @@ class PortalAutomationService:
                         "message": f"Tiến trình đã được dừng theo yêu cầu. Đã tải {downloaded_count} gói lỗi."
                     }
 
-                log(f"\n📦 ĐÃ TẢI XONG TỔNG CỘNG {downloaded_count} FILE HỒ SƠ LỖI.")
+                log(f"\n📦 ĐÃ TẢI XONG TỔNG CỘNG {downloaded_count} FILE HỒ SƠ LỖI (Thất bại: {len(still_failed)}).")
 
                 # 8. GỘP FILE EXCEL VÀ LỌC DÒNG TRÙNG
                 log("📊 Đang tiến hành gộp dữ liệu các file Excel và loại bỏ các dòng trùng lặp...")
@@ -1124,13 +1527,30 @@ class PortalAutomationService:
                 # Lưu context session
                 context.storage_state(path=self.session_file)
 
-                log("🌟 QUY TRÌNH LUỒNG C MỚI ĐÃ HOÀN TẤT TRỌN VẸN!")
+                failed_file_cnt = summary.get("failed_file_count", 0)
+                final_status = "partial" if (still_failed or failed_file_cnt > 0) else "success"
+                if final_status == "partial":
+                    log(
+                        f"⚠️ CẢNH BÁO THIẾU DỮ LIỆU LUỒNG C: {len(still_failed)} gói tải lỗi, "
+                        f"{failed_file_cnt} file không đọc được. Vui lòng kiểm tra lại các gói lỗi trước khi đối soát!"
+                    )
+                    msg_res = (
+                        f"Hoàn tất có cảnh báo: Tải được {downloaded_count} gói lỗi ({summary['unique_records']} dòng), "
+                        f"nhưng có {len(still_failed)} gói tải lỗi và {failed_file_cnt} file hỏng."
+                    )
+                else:
+                    log("🌟 QUY TRÌNH LUỒNG C MỚI ĐÃ HOÀN TẤT TRỌN VẸN!")
+                    msg_res = f"Tải thành công {downloaded_count} gói lỗi, tổng hợp thành {summary['unique_records']} bản ghi duy nhất."
+
                 return {
-                    "status": "success",
+                    "status": final_status,
                     "downloaded_count": downloaded_count,
+                    "failed_count": len(still_failed),
+                    "failed_records": still_failed,
+                    "portal_total_items": portal_total_items,
                     "file_path": final_output_file,
                     "summary": summary,
-                    "message": f"Tải thành công {downloaded_count} gói lỗi, tổng hợp thành {summary['unique_records']} bản ghi duy nhất."
+                    "message": msg_res
                 }
 
             except Exception as e:
@@ -1160,13 +1580,13 @@ class PortalAutomationService:
         log_func: Optional[Callable[[str], None]] = None,
         client_token: str = "",
         thang: Optional[Union[int, str]] = None,
-        tai_chua_de_nghi: bool = False
+        tai_chua_de_nghi: bool = False,
+        nam: Optional[Union[int, str]] = None,
     ) -> Dict[str, Any]:
         """
         LUỒNG B MỚI: Tự động tải Danh sách đề nghị thanh toán (listbh.xlsx) từ Cổng BHYT.
-        - Chọn kỳ quyết toán Tháng (theo tham số thang, mặc định tháng hiện tại).
-        - Tải danh sách 'Đã đề nghị thanh toán'.
-        - Tùy chọn tải thêm 'Chưa đề nghị thanh toán' và gộp nối tiếp 2 danh sách thành listbh.xlsx.
+        - Chọn kỳ quyết toán Tháng & Năm (tự suy luận năm trước nếu tải tháng 12 vào tháng 1).
+        - Xác thực đầy đủ dữ liệu trước khi thay thế listbh.xlsx (không ghi đè khi lỗi/rỗng bất thường).
         """
         if self.is_busy:
             raise Exception(f"Hệ thống đang thực thi một tác vụ khác (Luồng {self.current_flow}). Vui lòng chờ hoặc bấm 'Dừng' trước khi chạy mới.")
@@ -1181,13 +1601,9 @@ class PortalAutomationService:
             if log_func: log_func(msg)
             safe_print(f"[*] [Flow B] {msg}")
 
-        # Chuẩn hóa tháng mục tiêu (1 - 12)
-        if thang is not None and str(thang).strip().isdigit() and 1 <= int(str(thang).strip()) <= 12:
-            target_month = str(int(str(thang).strip()))
-        else:
-            target_month = str(datetime.datetime.now().month)
+        target_month, target_year = resolve_target_month_year(thang=thang, nam=nam)
 
-        log(f"🚀 Khởi động Luồng B (Tải danh sách đề nghị thanh toán Tháng {target_month}, Tải gộp Chưa đề nghị: {'CÓ' if tai_chua_de_nghi else 'KHÔNG'})...")
+        log(f"🚀 Khởi động Luồng B (Tải danh sách đề nghị thanh toán Tháng {target_month}/{target_year}, Tải gộp Chưa đề nghị: {'CÓ' if tai_chua_de_nghi else 'KHÔNG'})...")
 
         with sync_playwright() as p:
             log("🌐 Đang khởi động trình duyệt (Google Chrome / Microsoft Edge)...")
@@ -1228,9 +1644,10 @@ class PortalAutomationService:
                 if self.stop_requested:
                     return {"status": "stopped", "message": "Tiến trình đã bị dừng theo yêu cầu."}
 
-                # 3. Chọn Kỳ quyết toán là 'Tháng' và chọn đúng Tháng target_month
-                log(f"📅 Đang chọn Kỳ quyết toán: 'Tháng' và Tháng: {target_month}...")
-                month_set = page.evaluate("""(monthStr) => {
+                # 3. Chọn Kỳ quyết toán là 'Tháng', Năm target_year và Tháng target_month
+                log(f"📅 Đang chọn Kỳ quyết toán: 'Tháng', Tháng {target_month}/{target_year}...")
+                period_res = page.evaluate("""({monthStr, yearStr}) => {
+                    const out = { time_ok: false, year_ok: false, month_ok: false };
                     try {
                         const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
                         // 1. Chọn Kỳ quyết toán -> 'Tháng'
@@ -1242,37 +1659,58 @@ class PortalAutomationService:
                                 if (it && it.text && it.text.trim().toLowerCase().includes('tháng')) {
                                     cbTime.SetSelectedIndex(i);
                                     if (typeof cbTime.ProcessItemClick === 'function') cbTime.ProcessItemClick(i);
+                                    out.time_ok = true;
                                     break;
                                 }
                             }
                         }
-                        // 2. Chọn Tháng -> monthStr
+                        // 2. Chọn Năm -> yearStr
+                        const cbNam = window.cbx_nam || (cc ? cc.GetByName('cbx_nam') : null);
+                        if (cbNam) {
+                            const cntY = typeof cbNam.GetItemCount === 'function' ? cbNam.GetItemCount() : 0;
+                            for (let i = 0; i < cntY; i++) {
+                                const it = cbNam.GetItem(i);
+                                if (it && (String(it.text).trim() === yearStr || String(it.value).trim() === yearStr)) {
+                                    cbNam.SetSelectedIndex(i);
+                                    if (typeof cbNam.ProcessItemClick === 'function') cbNam.ProcessItemClick(i);
+                                    if (typeof cbNam.HideDropDown === 'function') cbNam.HideDropDown();
+                                    out.year_ok = true;
+                                    break;
+                                }
+                            }
+                        }
+                        // 3. Chọn Tháng -> monthStr
                         const cbM = window.cbx_thang || (cc ? cc.GetByName('cbx_thang') : null);
                         if (cbM) {
                             const cnt = typeof cbM.GetItemCount === 'function' ? cbM.GetItemCount() : 0;
-                            let matched = false;
                             for (let i = 0; i < cnt; i++) {
                                 const it = cbM.GetItem(i);
                                 if (it && (String(it.text).trim() === monthStr || String(it.value).trim() === monthStr)) {
                                     cbM.SetSelectedIndex(i);
                                     if (typeof cbM.ProcessItemClick === 'function') cbM.ProcessItemClick(i);
                                     if (typeof cbM.HideDropDown === 'function') cbM.HideDropDown();
-                                    matched = true;
+                                    out.month_ok = true;
                                     break;
                                 }
                             }
-                            if (!matched) {
-                                cbM.SetText(monthStr);
-                                if (typeof cbM.SetValue === 'function') cbM.SetValue(monthStr);
-                                if (typeof cbM.HideDropDown === 'function') cbM.HideDropDown();
-                            }
-                            return true;
                         }
                     } catch(e) {}
-                    return false;
-                }""", target_month)
+                    return out;
+                }""", {"monthStr": target_month, "yearStr": target_year})
 
-                if not month_set:
+                if not (isinstance(period_res, dict) and period_res.get("year_ok")):
+                    try:
+                        btn_y = page.locator("#cbx_nam_B-1, #cbx_nam_B-1Img").first
+                        if btn_y.is_visible(timeout=2000):
+                            btn_y.click(force=True)
+                            time.sleep(0.4)
+                            item_y = page.locator("#cbx_nam_DDD_L_LBT td, .dxeListBoxItem").filter(has_text=re.compile(rf"^{target_year}$")).first
+                            if item_y.is_visible(timeout=2000):
+                                item_y.click(force=True)
+                    except Exception as ye:
+                        log(f"DOM fallback năm: {ye}")
+
+                if not (isinstance(period_res, dict) and period_res.get("month_ok")):
                     try:
                         btn_m = page.locator("#cbx_thang_B-1, #cbx_thang_B-1Img").first
                         if btn_m.is_visible(timeout=2000):
@@ -1284,32 +1722,41 @@ class PortalAutomationService:
                     except Exception as me:
                         log(f"DOM fallback tháng: {me}")
 
-                log(f"✅ Đã chọn kỳ quyết toán Tháng {target_month}!")
+                log(f"✅ Đã chọn kỳ quyết toán Tháng {target_month}/{target_year}!")
                 self._wait_for_grid_ready(page, timeout_ms=30000, log_func=log)
                 if self.stop_requested:
                     return {"status": "stopped", "message": "Tiến trình đã bị dừng theo yêu cầu."}
 
-                # Helper tải file Excel theo trạng thái thanh toán
-                def select_status_and_download(status_text: str, dest_file_path: str) -> int:
+                # Helper chọn trạng thái, chờ callback tải lưới, đối chiếu pager và xác thực file Excel
+                def select_status_and_download(status_text: str, dest_file_path: str, allow_empty: bool = False) -> Tuple[Optional[pd.DataFrame], int, Optional[int]]:
                     log(f"🏷️ Đang chọn trạng thái: '{status_text}'...")
                     status_selected = page.evaluate("""(stText) => {
                         try {
                             const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
                             const cb = window.cb_TrangThaiTT || (cc ? cc.GetByName('cb_TrangThaiTT') : null);
                             if (cb) {
+                                const targetLow = stText.trim().toLowerCase();
                                 const count = typeof cb.GetItemCount === 'function' ? cb.GetItemCount() : 0;
+                                // Ưu tiên khớp chính xác tuyệt đối trước
                                 for (let i = 0; i < count; i++) {
                                     const it = cb.GetItem(i);
-                                    if (it && it.text && it.text.trim().toLowerCase().includes(stText.toLowerCase())) {
+                                    if (it && it.text && it.text.trim().toLowerCase() === targetLow) {
                                         cb.SetSelectedIndex(i);
                                         if (typeof cb.ProcessItemClick === 'function') cb.ProcessItemClick(i);
                                         if (typeof cb.HideDropDown === 'function') cb.HideDropDown();
                                         return true;
                                     }
                                 }
-                                cb.SetText(stText);
-                                if (typeof cb.HideDropDown === 'function') cb.HideDropDown();
-                                return true;
+                                // Fallback khớp chuỗi con
+                                for (let i = 0; i < count; i++) {
+                                    const it = cb.GetItem(i);
+                                    if (it && it.text && it.text.trim().toLowerCase().includes(targetLow)) {
+                                        cb.SetSelectedIndex(i);
+                                        if (typeof cb.ProcessItemClick === 'function') cb.ProcessItemClick(i);
+                                        if (typeof cb.HideDropDown === 'function') cb.HideDropDown();
+                                        return true;
+                                    }
+                                }
                             }
                         } catch(err) {}
                         return false;
@@ -1320,40 +1767,81 @@ class PortalAutomationService:
                         if btn_cb.is_visible(timeout=2000):
                             btn_cb.click(force=True)
                             time.sleep(0.4)
-                            item = page.locator("#cb_TrangThaiTT_DDD_L_LBT td, .dxeListBoxItem").filter(has_text=re.compile(re.escape(status_text), re.IGNORECASE)).first
-                            if item.is_visible(timeout=2000):
-                                item.click(force=True)
+                            exact_item = page.locator("#cb_TrangThaiTT_DDD_L_LBT td, .dxeListBoxItem").filter(
+                                has_text=re.compile(rf"^{re.escape(status_text)}$", re.IGNORECASE)
+                            ).first
+                            if exact_item.is_visible(timeout=1500):
+                                exact_item.click(force=True)
+                            else:
+                                item = page.locator("#cb_TrangThaiTT_DDD_L_LBT td, .dxeListBoxItem").filter(
+                                    has_text=re.compile(re.escape(status_text), re.IGNORECASE)
+                                ).first
+                                if item.is_visible(timeout=1500):
+                                    item.click(force=True)
 
-                    log(f"✅ Đã chọn trạng thái '{status_text}'!")
+                    # Xác nhận giá trị thực tế đang chọn trên combo
+                    actual_status = ""
+                    try:
+                        actual_status = str(page.evaluate("""() => {
+                            const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
+                            const cb = window.cb_TrangThaiTT || (cc ? cc.GetByName('cb_TrangThaiTT') : null);
+                            if (cb && typeof cb.GetText === 'function') return cb.GetText() || '';
+                            const inp = document.getElementById('cb_TrangThaiTT_I');
+                            return inp ? (inp.value || '') : '';
+                        }""") or "").strip()
+                    except Exception:
+                        pass
+
+                    if actual_status and status_text.lower() not in actual_status.lower():
+                        raise Exception(f"Không thể chọn trạng thái '{status_text}' (giá trị thực tế trên Cổng: '{actual_status}').")
+
+                    log(f"✅ Đã chọn trạng thái '{actual_status or status_text}'!")
                     self._wait_for_grid_ready(page, timeout_ms=30000, log_func=log)
                     if self.stop_requested:
-                        return -1
+                        return None, -1, None
 
-                    # Bấm nút Tìm kiếm
+                    # Bấm nút Tìm kiếm trong vòng đời callback đầy đủ
                     log(f"🔍 Bấm nút Tìm kiếm dữ liệu ('{status_text}')...")
-                    searched = page.evaluate("""() => {
-                        try {
-                            const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
-                            const btn = window.bt_TimKiem || (cc ? (cc.GetByName('bt_TimKiem') || cc.GetByName('btnTimKiem')) : null);
-                            if (btn && typeof btn.DoClick === 'function') {
-                                btn.DoClick();
-                                return true;
-                            }
-                        } catch(e) {}
-                        return false;
-                    }""")
-                    if not searched:
-                        s_el = page.locator("#bt_TimKiem_CD, #bt_TimKiem, #btnTimKiem").first
-                        if s_el.is_visible(timeout=2000):
-                            s_el.click(force=True)
+                    def _trigger_b_search():
+                        searched = page.evaluate("""() => {
+                            try {
+                                const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
+                                const btn = window.bt_TimKiem || (cc ? (cc.GetByName('bt_TimKiem') || cc.GetByName('btnTimKiem')) : null);
+                                if (btn && typeof btn.DoClick === 'function') {
+                                    btn.DoClick();
+                                    return true;
+                                }
+                            } catch(e) {}
+                            return false;
+                        }""")
+                        if not searched:
+                            s_el = page.locator("#bt_TimKiem_CD, #bt_TimKiem, #btnTimKiem").first
+                            if s_el.is_visible(timeout=2000):
+                                s_el.click(force=True)
 
-                    log(f"⏳ Đang chờ máy chủ Cổng BHYT nạp dữ liệu '{status_text}' Tháng {target_month} (tối đa 20 phút)...")
-                    self._wait_for_grid_ready(page, timeout_ms=1200000, log_func=log)
+                    log(f"⏳ Đang chờ máy chủ Cổng BHYT nạp dữ liệu '{status_text}' Tháng {target_month}/{target_year} (tối đa 20 phút)...")
+                    self._wait_for_grid_callback_cycle(page, "gvDanhSachHoSo", _trigger_b_search, timeout_ms=1200000, log_func=log)
                     if self.stop_requested:
-                        return -1
-                    log(f"✅ Dữ liệu '{status_text}' đã nạp xong!")
+                        return None, -1, None
 
-                    # Xuất Excel
+                    pager_b = self._get_grid_pager_info(page, "gvDanhSachHoSo")
+                    expected_total = pager_b.get("total_items")
+                    log(f"✅ Dữ liệu '{status_text}' đã nạp xong! (Cổng hiển thị: {expected_total if expected_total is not None else '?'} hồ sơ)")
+
+                    if allow_empty and pager_b.get("is_empty") and expected_total == 0:
+                        log(f"ℹ️ Danh sách '{status_text}' có 0 hồ sơ trên Cổng -> Bỏ qua xuất Excel bước này.")
+                        return pd.DataFrame(), 0, 0
+
+                    # Đóng popup xuất cũ nếu còn mở từ lượt trước
+                    try:
+                        close_old = page.locator("#PopupExport_HCB-1, .dxpc-closeBtn").first
+                        if close_old.is_visible(timeout=500):
+                            close_old.click(force=True)
+                            time.sleep(0.3)
+                    except Exception:
+                        pass
+
+                    # Mở hộp thoại Xuất Excel
                     log(f"📥 Đang kích hoạt Xuất Excel ('{status_text}')...")
                     page.evaluate("""() => {
                         try {
@@ -1362,10 +1850,14 @@ class PortalAutomationService:
                             if (btn && typeof btn.DoClick === 'function') btn.DoClick();
                         } catch(e) {}
                     }""")
-                    time.sleep(1.5)
+                    btn_down_loc = page.locator("#btnExportExcel_CD, #btnExportExcel, .dxbButton:has-text('Xuất excel')").first
+                    try:
+                        btn_down_loc.wait_for(state="visible", timeout=10000)
+                    except Exception:
+                        time.sleep(1.0)
 
                     if self.stop_requested:
-                        return -1
+                        return None, -1, expected_total
 
                     log(f"⚡ Đang bấm nút 'Xuất excel' để tải file ('{status_text}')...")
                     stop_hb = threading.Event()
@@ -1392,10 +1884,8 @@ class PortalAutomationService:
                                 } catch(e) {}
                                 return false;
                             }""")
-                            if not clicked_exp:
-                                btn_d = page.locator("#btnExportExcel_CD, #btnExportExcel, .dxbButton:has-text('Xuất excel')").first
-                                if btn_d.is_visible(timeout=5000):
-                                    btn_d.click(force=True)
+                            if not clicked_exp and btn_down_loc.is_visible(timeout=5000):
+                                btn_down_loc.click(force=True)
 
                         download = download_info.value
                         download.save_as(dest_file_path)
@@ -1407,19 +1897,23 @@ class PortalAutomationService:
                             pass
 
                     if self.stop_requested:
-                        return -1
+                        return None, -1, expected_total
 
-                    c_rows = 0
-                    try:
-                        df_check = pd.read_excel(dest_file_path, dtype=str)
-                        c_rows = len(df_check)
-                    except Exception as de:
-                        log(f"Kiểm tra file '{status_text}': {de}")
-
-                    log(f"✅ Tải thành công file '{status_text}': {c_rows} bản ghi.")
-                    return c_rows
+                    df_validated, c_rows = validate_listbh_excel_file(
+                        dest_file_path,
+                        status_label=status_text,
+                        expected_total=expected_total,
+                        allow_empty=allow_empty,
+                    )
+                    if expected_total is not None and c_rows < expected_total:
+                        log(f"⚠️ CẢNH BÁO: Cổng báo {expected_total} dòng nhưng file '{status_text}' chỉ chứa {c_rows} dòng!")
+                    else:
+                        log(f"✅ Tải & xác thực thành công file '{status_text}': {c_rows} bản ghi.")
+                    return df_validated, c_rows, expected_total
 
                 final_dest_path = os.path.join(self.upload_dir, "listbh.xlsx")
+                temp_da_path = os.path.join(self.upload_dir, "temp_listbh_da_de_nghi.xlsx")
+                temp_chua_path = os.path.join(self.upload_dir, "temp_listbh_chua_de_nghi.xlsx")
 
                 # Dọn dẹp các tệp listbh_YYYY_MM.xlsx tách tháng cũ nếu còn tồn tại
                 try:
@@ -1428,60 +1922,54 @@ class PortalAutomationService:
                 except Exception:
                     pass
 
-                if not tai_chua_de_nghi:
-                    # Chế độ cũ: Chỉ tải 'Đã đề nghị thanh toán'
-                    rows_da = select_status_and_download("Đã đề nghị thanh toán", final_dest_path)
-                    if self.stop_requested or rows_da == -1:
-                        log("🛑 Tiến trình Luồng B đã bị dừng lại theo yêu cầu người dùng.")
-                        return {"status": "stopped", "message": "Tiến trình đã được dừng bởi người dùng."}
+                try:
+                    if not tai_chua_de_nghi:
+                        df_da, rows_da, expected_da = select_status_and_download("Đã đề nghị thanh toán", temp_da_path, allow_empty=False)
+                        if self.stop_requested or rows_da == -1:
+                            log("🛑 Tiến trình Luồng B đã bị dừng lại theo yêu cầu người dùng.")
+                            return {"status": "stopped", "message": "Tiến trình đã được dừng bởi người dùng."}
 
-                    total_rows = rows_da
-                    detail_msg = f"Tải thành công {total_rows} bản ghi 'Đã đề nghị thanh toán' Tháng {target_month}."
-                else:
-                    # Chế độ mới: Tải 'Đã đề nghị thanh toán' + 'Chưa đề nghị thanh toán' rồi gộp
-                    temp_da_path = os.path.join(self.upload_dir, "temp_listbh_da_de_nghi.xlsx")
-                    temp_chua_path = os.path.join(self.upload_dir, "temp_listbh_chua_de_nghi.xlsx")
+                        os.replace(temp_da_path, final_dest_path)
+                        total_rows = rows_da
+                        expected_rows = expected_da
+                        detail_msg = f"Tải thành công {total_rows} bản ghi 'Đã đề nghị thanh toán' Tháng {target_month}/{target_year}."
+                    else:
+                        log("🔄 [Đợt 1/2] Đang tải danh sách 'Đã đề nghị thanh toán'...")
+                        df_da, rows_da, expected_da = select_status_and_download("Đã đề nghị thanh toán", temp_da_path, allow_empty=False)
+                        if self.stop_requested or rows_da == -1:
+                            log("🛑 Tiến trình Luồng B đã bị dừng lại theo yêu cầu người dùng.")
+                            return {"status": "stopped", "message": "Tiến trình đã được dừng bởi người dùng."}
 
-                    log("🔄 [Đợt 1/2] Đang tải danh sách 'Đã đề nghị thanh toán'...")
-                    rows_da = select_status_and_download("Đã đề nghị thanh toán", temp_da_path)
-                    if self.stop_requested or rows_da == -1:
-                        log("🛑 Tiến trình Luồng B đã bị dừng lại theo yêu cầu người dùng.")
-                        return {"status": "stopped", "message": "Tiến trình đã được dừng bởi người dùng."}
+                        log("🔄 [Đợt 2/2] Đang tải danh sách 'Chưa đề nghị thanh toán'...")
+                        df_chua, rows_chua, expected_chua = select_status_and_download("Chưa đề nghị thanh toán", temp_chua_path, allow_empty=True)
+                        if self.stop_requested or rows_chua == -1:
+                            log("🛑 Tiến trình Luồng B đã bị dừng lại theo yêu cầu người dùng.")
+                            return {"status": "stopped", "message": "Tiến trình đã được dừng bởi người dùng."}
 
-                    log("🔄 [Đợt 2/2] Đang tải danh sách 'Chưa đề nghị thanh toán'...")
-                    rows_chua = select_status_and_download("Chưa đề nghị thanh toán", temp_chua_path)
-                    if self.stop_requested or rows_chua == -1:
-                        log("🛑 Tiến trình Luồng B đã bị dừng lại theo yêu cầu người dùng.")
-                        return {"status": "stopped", "message": "Tiến trình đã được dừng bởi người dùng."}
+                        if df_chua is None or df_chua.empty:
+                            os.replace(temp_da_path, final_dest_path)
+                            total_rows = rows_da
+                        else:
+                            log(f"📂 Đang gộp 2 danh sách Excel (Đã đề nghị: {rows_da} dòng, Chưa đề nghị: {rows_chua} dòng)...")
+                            df_merged = pd.concat([df_da, df_chua], ignore_index=True).dropna(how="all")
+                            key_col_m = find_listbh_key_col_safe(df_merged)
+                            if key_col_m:
+                                df_merged["_dedup_lk"] = df_merged[key_col_m].apply(lambda x: normalize_ma_lk_cc(x).upper())
+                                df_merged = df_merged[df_merged["_dedup_lk"].str.len() > 0]
+                                df_merged = df_merged.drop_duplicates(subset=["_dedup_lk"], keep="first").drop(columns=["_dedup_lk"])
+                            write_df_preserving_text_excel_safe(df_merged, final_dest_path)
+                            total_rows = len(df_merged)
 
-                    log(f"📂 Đang gộp 2 danh sách Excel (Đã đề nghị: {rows_da} dòng, Chưa đề nghị: {rows_chua} dòng)...")
-                    try:
-                        df_da = read_excel_preserving_ma_lk_safe(temp_da_path)
-                    except Exception:
-                        df_da = pd.DataFrame()
-                    try:
-                        df_chua = read_excel_preserving_ma_lk_safe(temp_chua_path)
-                    except Exception:
-                        df_chua = pd.DataFrame()
-
-                    df_merged = pd.concat([df_da, df_chua], ignore_index=True).dropna(how="all")
-                    key_col_m = find_listbh_key_col_safe(df_merged)
-                    if key_col_m:
-                        df_merged["_dedup_lk"] = df_merged[key_col_m].apply(lambda x: normalize_ma_lk_cc(x).upper())
-                        df_merged = df_merged[df_merged["_dedup_lk"].str.len() > 0]
-                        df_merged = df_merged.drop_duplicates(subset=["_dedup_lk"], keep="first").drop(columns=["_dedup_lk"])
-                    write_df_preserving_text_excel_safe(df_merged, final_dest_path)
-                    total_rows = len(df_merged)
-
-                    detail_msg = f"Tải và gộp thành công {total_rows} bản ghi Tháng {target_month} (Đã đề nghị: {rows_da}, Chưa đề nghị: {rows_chua})."
-                    log(f"🎉 Gộp thành công toàn bộ dữ liệu vào listbh.xlsx: {total_rows} dòng!")
-
-                    # Dọn dẹp tệp tạm
-                    try:
-                        if os.path.exists(temp_da_path): os.remove(temp_da_path)
-                        if os.path.exists(temp_chua_path): os.remove(temp_chua_path)
-                    except Exception:
-                        pass
+                        expected_rows = (expected_da or 0) + (expected_chua or 0) if (expected_da is not None or expected_chua is not None) else None
+                        detail_msg = f"Tải và gộp thành công {total_rows} bản ghi Tháng {target_month}/{target_year} (Đã đề nghị: {rows_da}, Chưa đề nghị: {rows_chua})."
+                        log(f"🎉 Gộp thành công toàn bộ dữ liệu vào listbh.xlsx: {total_rows} dòng!")
+                finally:
+                    for tmp_p in (temp_da_path, temp_chua_path):
+                        if os.path.exists(tmp_p):
+                            try:
+                                os.remove(tmp_p)
+                            except Exception:
+                                pass
 
                 context.storage_state(path=self.session_file)
 
@@ -1490,7 +1978,9 @@ class PortalAutomationService:
                     "status": "success",
                     "file_path": final_dest_path,
                     "rows": total_rows,
+                    "expected_rows": expected_rows,
                     "month": target_month,
+                    "year": target_year,
                     "merged": tai_chua_de_nghi,
                     "message": detail_msg
                 }

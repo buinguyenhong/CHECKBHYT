@@ -1220,36 +1220,103 @@ async def upload_loi(
                         error_map = {}
                         for _, row in df.iterrows():
                             lk = excel_service.resolve_ma_lk_against_trusted_set(row["MA_LK"], trusted_keys_upload, num_map_upload)
-                            if lk:
-                                error_map[lk] = {
-                                    "maloi": str(row.get("MALOI", "")).strip(),
-                                    "motaloi": str(row.get("MOTALOI", "")).strip(),
-                                    "ngay_ra": row.get("Ngày ra", None) if not pd.isna(row.get("Ngày ra")) else None
-                                }
+                            if not lk:
+                                continue
+                            maloi_u = str(row.get("MALOI", "") or "").strip().upper()
+                            mota_clean = compare_service.clean_error_desc(str(row.get("MOTALOI", "") or ""))
+                            err_key = (maloi_u, mota_clean.lower())
+                            err_list = error_map.setdefault(lk, [])
+                            if not any(item["err_key"] == err_key for item in err_list):
+                                err_list.append({
+                                    "err_key": err_key,
+                                    "maloi": maloi_u,
+                                    "motaloi": mota_clean,
+                                    "ngay_ra": row.get("Ngày ra", None) if not pd.isna(row.get("Ngày ra")) else None,
+                                })
 
-                        active_records = local_db.query(Record).filter(
-                            Record.ngay_doi_soat == target_date,
-                            Record.status != "RESOLVED"
-                        ).all()
-
-                        for r in active_records:
+                        recs_by_lk = {}
+                        for r in active_records_pre:
                             rec_lk = his_service.chuan_hoa_ma_lk(r.ma_lk).upper()
-                            if rec_lk in error_map:
-                                err = error_map[rec_lk]
-                                r.type_group = "LOI"
-                                r.maloi = err["maloi"]
-                                r.motaloi = err["motaloi"]
-                                r.ngay_ra = err["ngay_ra"]
-                                updated_count += 1
+                            if rec_lk:
+                                recs_by_lk.setdefault(rec_lk, []).append(r)
 
-                                log = RecordLog(
-                                    record_id=r.id,
-                                    username=username_str,
-                                    action="CHANGE_STATUS",
-                                    note=f"Tu dong ghep ma loi moi nap: {err['maloi']} - {err['motaloi']}"
+                        for rec_lk, err_list in error_map.items():
+                            lk_recs = recs_by_lk.get(rec_lk, [])
+                            if not lk_recs:
+                                continue
+                            fail_recs = [r for r in lk_recs if r.type_group == "FAIL"]
+                            loi_recs = [r for r in lk_recs if r.type_group == "LOI"]
+
+                            loi_by_err_key = {}
+                            for lr in loi_recs:
+                                ek = (
+                                    str(lr.maloi or "").strip().upper(),
+                                    compare_service.clean_error_desc(str(lr.motaloi or "")).lower(),
                                 )
-                                local_db.add(log)
+                                loi_by_err_key.setdefault(ek, lr)
+
+                            template_rec = fail_recs[0] if fail_recs else (loi_recs[0] if loi_recs else lk_recs[0])
+                            fail_idx = 0
+
+                            for err in err_list:
+                                ek = err["err_key"]
+                                existing_loi = loi_by_err_key.get(ek)
+                                if existing_loi is not None:
+                                    if err["ngay_ra"] and existing_loi.ngay_ra != err["ngay_ra"]:
+                                        existing_loi.ngay_ra = err["ngay_ra"]
+                                        updated_count += 1
+                                    continue
+
+                                if fail_idx < len(fail_recs):
+                                    target_rec = fail_recs[fail_idx]
+                                    fail_idx += 1
+                                    target_rec.ma_lk = rec_lk
+                                    target_rec.type_group = "LOI"
+                                    target_rec.maloi = err["maloi"]
+                                    target_rec.motaloi = err["motaloi"]
+                                    target_rec.ngay_ra = err["ngay_ra"]
+                                    updated_count += 1
+                                    local_db.add(RecordLog(
+                                        record_id=target_rec.id,
+                                        username=username_str,
+                                        action="CHANGE_STATUS",
+                                        note=f"Tu dong ghep ma loi moi nap: {err['maloi']} - {err['motaloi']}"
+                                    ))
+                                    compare_service.sync_archive_error(local_db, target_rec)
+                                    loi_by_err_key[ek] = target_rec
+                                else:
+                                    new_rec = Record(
+                                        ma_lk=rec_lk,
+                                        ho_ten=template_rec.ho_ten,
+                                        ma_the=template_rec.ma_the,
+                                        ten_khoa=template_rec.ten_khoa,
+                                        ma_y_te=template_rec.ma_y_te,
+                                        ngay_ra_vien=template_rec.ngay_ra_vien,
+                                        loai_ca=template_rec.loai_ca,
+                                        tong_tien=template_rec.tong_tien or 0.0,
+                                        tien_bhyt=template_rec.tien_bhyt or 0.0,
+                                        ngay_doi_soat=template_rec.ngay_doi_soat,
+                                        status="PENDING",
+                                        type_group="LOI",
+                                        maloi=err["maloi"],
+                                        motaloi=err["motaloi"],
+                                        ngay_ra=err["ngay_ra"],
+                                        note="",
+                                    )
+                                    local_db.add(new_rec)
+                                    local_db.flush()
+                                    updated_count += 1
+                                    local_db.add(RecordLog(
+                                        record_id=new_rec.id,
+                                        username=username_str,
+                                        action="CREATE",
+                                        note=f"Tu dong bo sung dong loi moi nap: {err['maloi']} - {err['motaloi']}"
+                                    ))
+                                    compare_service.sync_archive_error(local_db, new_rec)
+                                    loi_by_err_key[ek] = new_rec
+
                         local_db.commit()
+                        compare_service.deduplicate_database_records(local_db)
                         _enrich_ma_may_safe(local_db, force_refresh=False)
                 finally:
                     local_db.close()
@@ -1337,6 +1404,9 @@ async def run_automation_v2_flow_c(
             "status": result.get("status", "success"),
             "flow": "C",
             "downloaded_count": result.get("downloaded_count", 0),
+            "failed_count": result.get("failed_count", 0),
+            "failed_records": result.get("failed_records", []),
+            "portal_total_items": result.get("portal_total_items"),
             "summary": result.get("summary", {}),
             "message": result.get("message", "Tải hoàn tất Luồng C.")
         }
@@ -1359,6 +1429,7 @@ async def run_automation_v2_flow_b(
     password = str(data.get("password", "")).strip()
     client_token = str(data.get("clientToken", "")).strip()
     thang = data.get("thang", None)
+    nam = data.get("nam", None)
     tai_chua_de_nghi = bool(data.get("taiChuaDeNghi", False) or data.get("tai_chua_de_nghi", False))
 
     portal_service.update_config(ma_cskcb=ma_cskcb, username=username, password=password)
@@ -1366,7 +1437,7 @@ async def run_automation_v2_flow_b(
     try:
         cur_m = thang or datetime.datetime.now().month
         add_portal_log(f"--- BẮT ĐẦU LUỒNG B (TẢI listbh.xlsx - THÁNG {cur_m}, GỘP CHƯA ĐỀ NGHỊ: {'CÓ' if tai_chua_de_nghi else 'KHÔNG'}) ---")
-        result = await asyncio.to_thread(portal_service.run_flow_b, add_portal_log, client_token, thang, tai_chua_de_nghi)
+        result = await asyncio.to_thread(portal_service.run_flow_b, add_portal_log, client_token, thang, tai_chua_de_nghi, nam)
         resolved_count = 0
         if result.get("status") == "success":
             def _reconcile_flow_b_sync():
@@ -1393,8 +1464,10 @@ async def run_automation_v2_flow_b(
             "status": result.get("status", "success"),
             "flow": "B",
             "rows": result.get("rows", 0),
+            "expected_rows": result.get("expected_rows"),
             "resolved_count": resolved_count,
             "month": result.get("month", cur_m),
+            "year": result.get("year"),
             "merged": result.get("merged", tai_chua_de_nghi),
             "file_path": result.get("file_path", ""),
             "message": result.get("message", "Tải hoàn tất Luồng B.")
@@ -1971,6 +2044,7 @@ def export_department_loi(
         Record.ngay_ra_vien >= month_start,
         Record.ngay_ra_vien < month_end
     ).order_by(Record.ngay_ra_vien.asc()).all()
+    records = ma_may_lookup_service.deduplicate_loi_records(records)
 
     data = []
     for r in records:
@@ -2257,6 +2331,77 @@ async def enrich_admin_loi_ma_may(
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Lỗi tra cứu Mã máy SQL: {str(e)}")
+
+
+@app.post("/api/records/admin/loi/reset-sql")
+def generate_loi_reset_sql(
+    payload: Optional[dict] = None,
+    user: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    """
+    Sinh script SQL reset cờ xuất XML chỉ đọc cho các ca LỖI được chọn trên Tab 3.
+    Tuyệt đối không làm thay đổi trạng thái Record, RecordLog, ErrorHistoryArchive hay dữ liệu HIS.
+    """
+    body = payload or {}
+    raw_items = body.get("items") or []
+    raw_ma_lks = body.get("ma_lks") or []
+
+    unique_keys = []
+    loai_by_key = {}
+
+    def _register_entry(raw_lk, raw_loai=None):
+        lk = his_service.chuan_hoa_ma_lk(raw_lk).upper()
+        if not lk:
+            return
+        if lk not in loai_by_key:
+            unique_keys.append(lk)
+            loai_by_key[lk] = None
+        loai_str = str(raw_loai or "").strip()
+        if loai_str in ("Ngoại trú", "Nội trú") and not loai_by_key[lk]:
+            loai_by_key[lk] = loai_str
+
+    for entry in raw_items:
+        if isinstance(entry, dict):
+            _register_entry(entry.get("ma_lk"), entry.get("loai_ca"))
+        else:
+            _register_entry(entry, None)
+
+    for raw_lk in raw_ma_lks:
+        _register_entry(raw_lk, None)
+
+    if not unique_keys:
+        raise HTTPException(status_code=400, detail="Vui lòng chọn ít nhất 1 ca lỗi để sinh script reset.")
+
+    missing_keys = [k for k in unique_keys if not loai_by_key.get(k)]
+    if missing_keys:
+        query_keys = set(missing_keys)
+        for k in missing_keys:
+            if "/CC" in k:
+                query_keys.add(k.replace("/CC", "_CC"))
+        db_recs = db.query(Record).filter(Record.ma_lk.in_(list(query_keys))).all()
+        for rec in db_recs:
+            rec_lk = his_service.chuan_hoa_ma_lk(rec.ma_lk).upper()
+            if rec_lk in loai_by_key and not loai_by_key[rec_lk]:
+                loai_by_key[rec_lk] = resolve_loai_ca(rec)
+
+    ngoai_tru_keys = []
+    noi_tru_keys = []
+    for lk in unique_keys:
+        resolved_loai = loai_by_key.get(lk) or ("Ngoại trú" if lk.startswith("TN.") else "Nội trú")
+        if resolved_loai == "Ngoại trú":
+            ngoai_tru_keys.append(lk)
+        else:
+            noi_tru_keys.append(lk)
+
+    sql_command = his_service.build_combined_reset_sql(ngoai_tru_keys, noi_tru_keys)
+    return {
+        "success": True,
+        "total_cases": len(ngoai_tru_keys) + len(noi_tru_keys),
+        "ngoai_tru_count": len(ngoai_tru_keys),
+        "noi_tru_count": len(noi_tru_keys),
+        "sql_command": sql_command,
+    }
 
 
 @app.get("/api/records/admin/fail")
@@ -2861,6 +3006,7 @@ def export_loi_list(
     db: Session = Depends(get_db)
 ):
     """Xuất file Excel danh sách các ca bị LỖI chuẩn hóa 4 sheet (Lỗi chung, Vi tính, Lỗi thầu thuốc, Tra cứu)"""
+    compare_service.deduplicate_database_records(db)
     query = db.query(Record).filter(
         Record.type_group == "LOI",
         Record.status != "RESOLVED"
