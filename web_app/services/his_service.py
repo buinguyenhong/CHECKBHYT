@@ -332,21 +332,6 @@ def sql_exec_sp(conn, sp_name: str, tu: str, den: str) -> pd.DataFrame:
     rows = cur.fetchall()
     return pd.DataFrame.from_records(rows, columns=cols)
 
-def run_update_sql(conn, sql_text: str) -> int:
-    cur = conn.cursor()
-    try:
-        cur.timeout = SQL_QUERY_TIMEOUT_SECONDS
-    except Exception:
-        pass
-    cur.execute("SET NOCOUNT ON;")
-    cur.execute(sql_text)
-    try:
-        rc = cur.rowcount
-    except Exception:
-        rc = -1
-    conn.commit()
-    return rc
-
 def get_col_series(df: pd.DataFrame, candidates: list[str], default_val="") -> pd.Series:
     if df.empty:
         return pd.Series(dtype=str)
@@ -850,17 +835,3 @@ WHERE ba.SoBenhAn IN (
     {quoted}
 );
 """
-
-def execute_reset(cfg: dict, keys: list[str], loai: str) -> int:
-    """
-    Chạy cập nhật reset cờ xuất trên database HIS của bệnh viện
-    """
-    sql_script = build_reset_sql(keys, loai)
-    if sql_script.startswith("--"):
-        return 0
-        
-    conn = get_conn(cfg)
-    try:
-        return run_update_sql(conn, sql_script)
-    finally:
-        conn.close()

@@ -19,7 +19,7 @@ Tài liệu này mô tả chi tiết yêu cầu kỹ thuật, kiến trúc độ
 *   **Cơ chế kích hoạt:** Kích hoạt kiểm tra cho các hồ sơ **chưa gửi thành công lên cổng** từ đợt đối soát hiện tại hoặc theo khoảng ngày (áp dụng bộ lọc `or_(Record.status != 'RESOLVED', Record.status.is_(None))`).
 *   **Cơ chế đầu ra:** Hiển thị trên giao diện Tab 9 mới, tra cứu chi tiết vi phạm từng hồ sơ, xuất báo cáo Excel (`report_exporter.py`).
 *   **Bảo vệ hủy tiến trình:** Quản lý `CURRENT_VALIDATION_PROGRESS` qua cơ chế in-place dictionary, bảo đảm trạng thái `CANCELLED` không bị ghi đè thành `COMPLETED`.
-*   **Tách biệt an toàn:** Mọi thao tác tại Tab 9 đều chỉ đọc XML; riêng việc sinh script SQL reset cờ xuất cho ca lỗi thực hiện thủ công tại Tab 3 (`POST /api/records/admin/loi/reset-sql`) cũng cam kết chỉ đọc hoàn toàn và chỉ trả về chuỗi SQL để IT copy; còn dữ liệu đầu vào `listbh.xlsx` / `HoSoLoiChiTiet.xlsx` từ Luồng B/C RPA được kiểm tra chữ ký `.xlsx` và đối chiếu Pager trước khi lưu.
+*   **Tách biệt an toàn:** Mọi thao tác tại Tab 9 đều chỉ đọc XML; đối với Nhánh A, dịch vụ `his_service.py` cũng vận hành hoàn toàn ở chế độ chỉ đọc (đã loại bỏ các hàm ghi trực tiếp HIS cũ `run_update_sql` / `execute_reset`) — việc sinh script SQL reset cờ xuất cho ca lỗi tại Tab 3 (`POST /api/records/admin/loi/reset-sql`, hỗ trợ lọc theo nhóm lỗi/mã lỗi và cuộn ngang cố định cột thao tác) chỉ trả về chuỗi SQL để IT copy; còn dữ liệu đầu vào `listbh.xlsx` / `HoSoLoiChiTiet.xlsx` từ Luồng B/C hoặc chuỗi chạy gộp B+C (`POST /api/automation/v2/upload-bc-and-reconcile`) đều được kiểm tra chữ ký `.xlsx` và đối chiếu Pager trước khi lưu.
 
 ---
 

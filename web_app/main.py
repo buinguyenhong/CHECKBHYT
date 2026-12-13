@@ -1641,6 +1641,71 @@ async def upload_and_reconcile_from_tool(
     }
 
 
+@app.post("/api/automation/v2/upload-bc-and-reconcile")
+async def upload_bc_and_reconcile_from_tool(
+    listbh_file: UploadFile = File(...),
+    loi_file: UploadFile = File(...),
+    fromDate: Optional[str] = Form(None),
+    toDate: Optional[str] = Form(None),
+    from_date: Optional[str] = Form(None),
+    to_date: Optional[str] = Form(None),
+):
+    """
+    Nhận đồng thời cả listbh.xlsx (Luồng B) và HoSoLoiChiTiet.xlsx (Luồng C) từ tool runner,
+    lưu an toàn vào uploaded_files và chạy đối soát CSDL 1 lần duy nhất (include_errors=True).
+    """
+    from services.portal_automation import UPLOAD_DIR as PA_UPLOAD_DIR
+
+    content_b = await listbh_file.read()
+    content_c = await loi_file.read()
+
+    today = datetime.date.today()
+    first_day_of_month = today.replace(day=1)
+
+    from_raw = (fromDate or from_date or "").strip()
+    to_raw = (toDate or to_date or "").strip()
+
+    clean_from = from_raw.replace("-", "").replace("/", "") if from_raw else first_day_of_month.strftime("%Y%m%d")
+    clean_to = to_raw.replace("-", "").replace("/", "") if to_raw else today.strftime("%Y%m%d")
+
+    dest_loi_path = os.path.join(PA_UPLOAD_DIR, "HoSoLoiChiTiet.xlsx")
+
+    def _run_bc_upload_and_reconcile_sync():
+        local_db = SessionLocal()
+        try:
+            _save_and_archive_listbh(content_b, PA_UPLOAD_DIR, db=local_db)
+
+            tmp_path = f"{dest_loi_path}.{os.getpid()}.tmp.xlsx"
+            try:
+                with open(tmp_path, "wb") as f:
+                    f.write(content_c)
+                os.replace(tmp_path, dest_loi_path)
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except Exception:
+                        pass
+
+            admin_user = local_db.query(User).filter(User.role == "admin").first()
+            if not admin_user:
+                admin_user = local_db.query(User).first()
+
+            return compare_records(clean_from, clean_to, include_errors=True, user=admin_user, db=local_db)
+        finally:
+            local_db.close()
+
+    compare_res = await asyncio.to_thread(_run_bc_upload_and_reconcile_sync)
+    return {
+        "status": "success",
+        "flow": "BC",
+        "from_date": clean_from,
+        "to_date": clean_to,
+        "compare_result": compare_res,
+        "message": f"Đã nhận cả listbh.xlsx + HoSoLoiChiTiet.xlsx và hoàn tất đối soát CSDL từ {clean_from} đến {clean_to}!"
+    }
+
+
 # Fallback tương thích ngược cho các client cũ nếu có gọi endpoint cũ
 @app.post("/api/automation/flow-b")
 async def legacy_flow_b(data: dict, user: User = Depends(require_admin), db: Session = Depends(get_db)):

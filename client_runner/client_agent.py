@@ -202,7 +202,7 @@ class ClientRPAGui:
 
         self.root = root
         self.root.title("CheckBHYT - Client RPA Runner (Local Web Bridge)")
-        self.root.geometry("680x750")
+        self.root.geometry("720x790")
         self.root.resizable(False, False)
 
         # Trạng thái thời gian thực phục vụ WebApp Bridge
@@ -232,6 +232,7 @@ class ClientRPAGui:
         self.portal_pass = tk.StringVar(value="Nguyenhong123@")
         self.portal_url = tk.StringVar(value="https://gdbhyt.baohiemxahoi.gov.vn/")
         self.b_thang = tk.StringVar(value=str(datetime.date.today().month))
+        self.b_nam = tk.StringVar(value=str(datetime.date.today().year))
         self.b_tai_chua_de_nghi = tk.BooleanVar(value=False)
         self.c_from_stt = tk.StringVar(value="1")
         self.c_to_stt = tk.StringVar(value="100")
@@ -284,14 +285,17 @@ class ClientRPAGui:
             self.root.after(0, lambda: self.to_date.set(to_d))
         if server_url:
             self.root.after(0, lambda: self.server_url.set(server_url))
+        if thang is not None:
+            self.root.after(0, lambda: self.b_thang.set(str(thang)))
+        if nam is not None:
+            self.root.after(0, lambda: self.b_nam.set(str(nam)))
         if from_stt is not None:
             self.root.after(0, lambda: self.c_from_stt.set(str(from_stt)))
         if to_stt is not None:
             self.root.after(0, lambda: self.c_to_stt.set(str(to_stt)))
 
         self.save_config()
-        self.root.after(0, lambda: self.btn_flow_b.configure(state=tk.DISABLED))
-        self.root.after(0, lambda: self.btn_flow_c.configure(state=tk.DISABLED))
+        self.root.after(0, lambda: self._set_action_buttons_state(tk.DISABLED))
 
         self.is_running = True
         self.last_status = {
@@ -422,9 +426,12 @@ class ClientRPAGui:
 
         # Cấu hình riêng cho Luồng B
         tk.Label(date_frame, text="Tháng (B):", font=("Segoe UI", 9, "bold"), bg=self.card_bg, fg="#38bdf8").pack(side=tk.LEFT)
-        tk.Entry(date_frame, textvariable=self.b_thang, font=("Segoe UI", 10, "bold"), bg="#0f172a", fg="#38bdf8", insertbackground=self.text_main, bd=1, relief=tk.SOLID, width=4, justify="center").pack(side=tk.LEFT, padx=(5, 12), ipady=3)
+        tk.Entry(date_frame, textvariable=self.b_thang, font=("Segoe UI", 10, "bold"), bg="#0f172a", fg="#38bdf8", insertbackground=self.text_main, bd=1, relief=tk.SOLID, width=3, justify="center").pack(side=tk.LEFT, padx=(4, 8), ipady=3)
 
-        chk_chua = tk.Checkbutton(date_frame, text="Tải gộp Chưa đề nghị", variable=self.b_tai_chua_de_nghi, font=("Segoe UI", 8, "bold"), bg=self.card_bg, fg="#cbd5e1", selectcolor="#0f172a", activebackground=self.card_bg, activeforeground="#ffffff")
+        tk.Label(date_frame, text="Năm:", font=("Segoe UI", 9, "bold"), bg=self.card_bg, fg="#38bdf8").pack(side=tk.LEFT)
+        tk.Entry(date_frame, textvariable=self.b_nam, font=("Segoe UI", 10, "bold"), bg="#0f172a", fg="#38bdf8", insertbackground=self.text_main, bd=1, relief=tk.SOLID, width=5, justify="center").pack(side=tk.LEFT, padx=(4, 10), ipady=3)
+
+        chk_chua = tk.Checkbutton(date_frame, text="Tải gộp Chưa ĐN", variable=self.b_tai_chua_de_nghi, font=("Segoe UI", 8, "bold"), bg=self.card_bg, fg="#cbd5e1", selectcolor="#0f172a", activebackground=self.card_bg, activeforeground="#ffffff")
         chk_chua.pack(side=tk.LEFT)
 
         stt_frame = tk.Frame(card2, bg=self.card_bg)
@@ -470,6 +477,20 @@ class ClientRPAGui:
             cursor="hand2"
         )
         self.btn_flow_c.pack(side=tk.RIGHT, fill=tk.X, expand=True, ipady=8, padx=(5, 0))
+
+        self.btn_flow_bc = tk.Button(
+            card3,
+            text="🚀 Chạy gộp B + C + Đối soát (Luồng B >> Luồng C >> Nạp CSDL 1 lần)",
+            command=self.start_flow_bc,
+            font=("Segoe UI", 9, "bold"),
+            bg=self.accent_green,
+            fg=self.text_main,
+            activebackground="#059669",
+            activeforeground="white",
+            bd=0,
+            cursor="hand2"
+        )
+        self.btn_flow_bc.pack(fill=tk.X, pady=(8, 0), ipady=7)
 
         # Card 4: Realtime Log Console
         card4 = tk.Frame(self.root, bg=self.card_bg, padx=15, pady=10)
@@ -518,10 +539,17 @@ class ClientRPAGui:
             password=self.portal_pass.get().strip(),
         )
 
+    def _set_action_buttons_state(self, state):
+        for btn in (getattr(self, "btn_flow_b", None), getattr(self, "btn_flow_c", None), getattr(self, "btn_flow_bc", None)):
+            if btn is not None:
+                try:
+                    btn.configure(state=state)
+                except Exception:
+                    pass
+
     def start_flow_b(self):
         self.save_config()
-        self.btn_flow_b.configure(state=tk.DISABLED)
-        self.btn_flow_c.configure(state=tk.DISABLED)
+        self._set_action_buttons_state(tk.DISABLED)
         self.is_running = True
         self.last_status = {"status": "running", "flow": "B", "message": "Đang khởi chạy Luồng B...", "error": None}
         threading.Thread(
@@ -529,6 +557,7 @@ class ClientRPAGui:
             kwargs={
                 "is_from_web": False,
                 "thang": self.b_thang.get().strip(),
+                "nam": self.b_nam.get().strip(),
                 "tai_chua_de_nghi": bool(self.b_tai_chua_de_nghi.get())
             },
             daemon=True
@@ -541,16 +570,17 @@ class ClientRPAGui:
         clean_from = from_d.replace('-', '').replace('/', '')
         clean_to = to_d.replace('-', '').replace('/', '')
         use_thang = thang if (thang is not None and str(thang).strip()) else self.b_thang.get().strip()
+        use_nam = nam if (nam is not None and str(nam).strip()) else self.b_nam.get().strip()
 
         self.is_running = True
         self._sync_rpa_config()
         self.last_status = {
             "status": "running",
             "flow": "B",
-            "message": f"Đang chạy Luồng B (Tháng {use_thang}, Tải gộp Chưa ĐN: {tai_chua_de_nghi})...",
+            "message": f"Đang chạy Luồng B (Tháng {use_thang}/{use_nam}, Tải gộp Chưa ĐN: {tai_chua_de_nghi})...",
             "error": None
         }
-        self.log(f"=== BẮT ĐẦU LUỒNG B (THÁNG {use_thang} - TẢI GỘP CHƯA ĐN: {tai_chua_de_nghi}) ===")
+        self.log(f"=== BẮT ĐẦU LUỒNG B (THÁNG {use_thang}/{use_nam} - TẢI GỘP CHƯA ĐN: {tai_chua_de_nghi}) ===")
 
         try:
             res = self.rpa_service.run_flow_b(
@@ -558,7 +588,7 @@ class ClientRPAGui:
                 client_token="",
                 thang=use_thang,
                 tai_chua_de_nghi=bool(tai_chua_de_nghi),
-                nam=nam,
+                nam=use_nam,
             )
             if res.get("status") != "success":
                 msg = res.get("message", "Luồng B không hoàn tất.")
@@ -597,13 +627,11 @@ class ClientRPAGui:
                 self.root.after(0, lambda err=str(e): messagebox.showerror("Lỗi Luồng B", err))
         finally:
             self.is_running = False
-            self.root.after(0, lambda: self.btn_flow_b.configure(state=tk.NORMAL))
-            self.root.after(0, lambda: self.btn_flow_c.configure(state=tk.NORMAL))
+            self.root.after(0, lambda: self._set_action_buttons_state(tk.NORMAL))
 
     def start_flow_c(self):
         self.save_config()
-        self.btn_flow_b.configure(state=tk.DISABLED)
-        self.btn_flow_c.configure(state=tk.DISABLED)
+        self._set_action_buttons_state(tk.DISABLED)
         self.is_running = True
         self.last_status = {"status": "running", "flow": "C", "message": "Đang khởi chạy Luồng C...", "error": None}
         threading.Thread(
@@ -688,8 +716,112 @@ class ClientRPAGui:
                 self.root.after(0, lambda m=str(e): messagebox.showerror("Lỗi", f"Lỗi Luồng C: {m}"))
         finally:
             self.is_running = False
-            self.root.after(0, lambda: self.btn_flow_b.configure(state=tk.NORMAL))
-            self.root.after(0, lambda: self.btn_flow_c.configure(state=tk.NORMAL))
+            self.root.after(0, lambda: self._set_action_buttons_state(tk.NORMAL))
+
+    def start_flow_bc(self):
+        self.save_config()
+        self._set_action_buttons_state(tk.DISABLED)
+        self.is_running = True
+        self.last_status = {"status": "running", "flow": "BC", "message": "Đang khởi chạy chuỗi B + C + Đối soát...", "error": None}
+        threading.Thread(
+            target=self._run_flow_bc_worker,
+            daemon=True,
+        ).start()
+
+    def _run_flow_bc_worker(self):
+        from_d = self.from_date.get().strip()
+        to_d = self.to_date.get().strip()
+        srv = self.server_url.get().strip().rstrip("/")
+        clean_from = from_d.replace('-', '').replace('/', '')
+        clean_to = to_d.replace('-', '').replace('/', '')
+        use_thang = self.b_thang.get().strip()
+        use_nam = self.b_nam.get().strip()
+        tai_chua = bool(self.b_tai_chua_de_nghi.get())
+
+        try:
+            use_from_stt = int(self.c_from_stt.get().strip() or 1)
+        except Exception:
+            use_from_stt = 1
+        try:
+            use_to_stt = int(self.c_to_stt.get().strip() or 100)
+        except Exception:
+            use_to_stt = 100
+
+        self.is_running = True
+        self._sync_rpa_config()
+        self.log(f"=== BẮT ĐẦU CHUỖI B >> C >> ĐỐI SOÁT (B: Tháng {use_thang}/{use_nam} | C: STT {use_from_stt}-{use_to_stt}) ===")
+
+        try:
+            # Bước 1/3: Luồng B
+            self.log("▶ Bước 1/3: Chạy Luồng B...")
+            res_b = self.rpa_service.run_flow_b(
+                log_func=self.log,
+                client_token="",
+                thang=use_thang,
+                tai_chua_de_nghi=tai_chua,
+                nam=use_nam,
+            )
+            if res_b.get("status") != "success":
+                msg_b = res_b.get("message", "Luồng B không hoàn tất.")
+                self.last_status = {"status": res_b.get("status", "error"), "flow": "BC", "message": msg_b, "error": msg_b}
+                return
+
+            path_b = res_b.get("file_path") or os.path.join(TEMP_DIR, "listbh.xlsx")
+            rows_b = res_b.get("rows", 0)
+
+            # Bước 2/3: Luồng C
+            self.log("▶ Bước 2/3: Chạy Luồng C...")
+            res_c = self.rpa_service.run_flow_c(
+                from_stt=use_from_stt,
+                to_stt=use_to_stt,
+                filter_col5="1",
+                log_func=self.log,
+                client_token="",
+            )
+            status_c = res_c.get("status", "success")
+            if status_c not in ("success", "partial"):
+                msg_c = res_c.get("message", "Luồng C không hoàn tất.")
+                self.last_status = {"status": status_c, "flow": "BC", "message": msg_c, "error": msg_c}
+                return
+
+            is_partial = (status_c == "partial")
+            failed_cnt = res_c.get("failed_count", 0)
+            path_c = res_c.get("file_path") or os.path.join(TEMP_DIR, "HoSoLoiChiTiet.xlsx")
+
+            # Bước 3/3 (Phương án 2): Gửi đồng thời cả 2 tệp lên Server để đối soát 1 lần
+            self.log(f"▶ Bước 3/3: Đẩy cả listbh.xlsx ({rows_b} ca) + HoSoLoiChiTiet.xlsx lên {srv} để đối soát...")
+            with open(path_b, "rb") as fb, open(path_c, "rb") as fc:
+                r_sync = requests.post(
+                    f"{srv}/api/automation/v2/upload-bc-and-reconcile",
+                    data={"fromDate": clean_from, "toDate": clean_to},
+                    files={
+                        "listbh_file": ("listbh.xlsx", fb, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+                        "loi_file": ("HoSoLoiChiTiet.xlsx", fc, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+                    },
+                    timeout=600,
+                )
+
+            if r_sync.status_code != 200:
+                raise Exception(f"Máy chủ trả về mã {r_sync.status_code}: {r_sync.text}")
+
+            res_data = r_sync.json()
+            base_msg = res_data.get("message", "Hoàn tất")
+            if is_partial:
+                warn_msg = f"CẢNH BÁO: Luồng C thiếu {failed_cnt} gói lỗi! Đã đối soát phần còn lại: {base_msg}"
+                self.last_status = {"status": "partial", "flow": "BC", "message": warn_msg, "error": warn_msg}
+                self.log(f"⚠️ {warn_msg}")
+                self.root.after(0, lambda m=warn_msg: messagebox.showwarning("Hoàn tất B+C (Có cảnh báo)", m))
+            else:
+                self.last_status = {"status": "success", "flow": "BC", "message": base_msg, "error": None}
+                self.log(f"=== HOÀN TẤT TOÀN BỘ CHUỖI B + C + ĐỐI SOÁT! ✅ ({base_msg}) ===")
+                self.root.after(0, lambda m=base_msg: messagebox.showinfo("Hoàn tất B + C + Đối soát", m))
+        except Exception as e:
+            self.last_status = {"status": "error", "flow": "BC", "message": str(e), "error": str(e)}
+            self.log(f"LỖI CHUỖI B + C: {e}")
+            self.root.after(0, lambda m=str(e): messagebox.showerror("Lỗi chuỗi B + C", m))
+        finally:
+            self.is_running = False
+            self.root.after(0, lambda: self._set_action_buttons_state(tk.NORMAL))
 
 
 if __name__ == "__main__":

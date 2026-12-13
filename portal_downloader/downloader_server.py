@@ -304,6 +304,50 @@ async def handle_push_to_server(data: dict):
         return JSONResponse(status_code=500, content={"status": "error", "detail": str(e)})
 
 
+@app.post("/api/push-bc-to-server")
+async def handle_push_bc_to_server(data: dict):
+    """Gửi đồng thời cả listbh.xlsx (Luồng B) và HoSoLoiChiTiet.xlsx (Luồng C) lên máy chủ CHECKBHYT để đối soát 1 lần."""
+    server_url = str(data.get("server_url", "")).strip().rstrip("/") or "http://127.0.0.1:8000"
+    from_date = str(data.get("fromDate", "") or data.get("from_date", "")).strip()
+    to_date = str(data.get("toDate", "") or data.get("to_date", "")).strip()
+
+    path_b = os.path.join(OUTPUT_DIR, "listbh.xlsx")
+    path_c = os.path.join(OUTPUT_DIR, "HoSoLoiChiTiet.xlsx")
+
+    if not os.path.exists(path_b):
+        raise HTTPException(status_code=404, detail="Không tìm thấy tệp listbh.xlsx. Hãy chạy Luồng B trước.")
+    if not os.path.exists(path_c):
+        raise HTTPException(status_code=404, detail="Không tìm thấy tệp HoSoLoiChiTiet.xlsx. Hãy chạy Luồng C trước.")
+
+    date_hint = f" (Đối soát CSDL: {from_date} đến {to_date})" if from_date and to_date else ""
+    add_log(f"📤 Đang gửi đồng thời listbh.xlsx + HoSoLoiChiTiet.xlsx lên máy chủ CHECKBHYT ({server_url}){date_hint}...")
+
+    upload_endpoint = f"{server_url}/api/automation/v2/upload-bc-and-reconcile"
+
+    def do_upload_bc():
+        with open(path_b, "rb") as fb, open(path_c, "rb") as fc:
+            files = {
+                "listbh_file": ("listbh.xlsx", fb, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+                "loi_file": ("HoSoLoiChiTiet.xlsx", fc, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            }
+            form_payload = {
+                "fromDate": from_date,
+                "toDate": to_date,
+            }
+            return requests.post(upload_endpoint, files=files, data=form_payload, timeout=600)
+
+    try:
+        resp = await asyncio.to_thread(do_upload_bc)
+        if resp.status_code == 200:
+            res_data = resp.json()
+            add_log(f"✅ Đã đẩy cả 2 tệp và đối soát CSDL hoàn tất: {res_data.get('message', '')}")
+            return {"status": "success", "server_response": res_data}
+        raise Exception(f"Máy chủ phản hồi mã {resp.status_code}: {resp.text}")
+    except Exception as e:
+        add_log(f"❌ Lỗi gửi đồng thời B+C lên máy chủ: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "detail": str(e)})
+
+
 def open_browser():
     time.sleep(1.2)
     webbrowser.open("http://localhost:8765")

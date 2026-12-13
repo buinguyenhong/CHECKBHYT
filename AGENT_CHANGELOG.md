@@ -56,6 +56,64 @@ Nguyên tắc:
 
 ## Nhật ký thay đổi
 
+## 2026-12-13 14:35 - Antigravity (Gỡ Hàm Ghi HIS Thừa & Cải Tổ Bảng Tab 3 `#tab_loi` + Bộ Lọc Lỗi)
+
+### Mục tiêu
+- Gỡ bỏ các hàm ghi trực tiếp lên SQL Server HIS không còn sử dụng (`run_update_sql`, `execute_reset`) trong `web_app/services/his_service.py` để bảo đảm kết nối HIS thuần chỉ đọc (chỉ sinh chuỗi SQL copy chạy trên SSMS).
+- Cải tổ giao diện bảng Danh sách dữ liệu lỗi Tab 3 (`#tab_loi` / `#loiTable` trong `web_app/templates/admin.html`): giải quyết tình trạng cột `Mô tả lỗi` bị bóp hẹp kéo dài trang, bổ sung cuộn ngang/dọc mượt mà, đưa các nút thao tác lên cột đầu và bổ sung bộ lọc nhóm lỗi + mã lỗi.
+
+### Thay đổi
+- `web_app/services/his_service.py`:
+  - Xóa `run_update_sql()` và `execute_reset()`; giữ nguyên các hàm truy vấn chỉ đọc và sinh chuỗi SQL (`build_reset_sql()`, `build_combined_reset_sql()`, `build_benhan_unlock_sql()`).
+- `web_app/templates/admin.html`:
+  - Bọc `#loiTable` trong `#loiTableWrapper` (`overflow: auto; max-block-size: min(68vh, 720px); tabindex="0" role="region"`), áp dụng `border-collapse: separate; border-spacing: 0;` và `width: max-content; min-width: 100%;` để cuộn ngang mượt.
+  - Cố định bên trái (`position: sticky`) 3 cột đầu gồm **Checkbox**, **Hành động** (`Sửa / Duyệt`, `Lịch sử` đưa từ cột cuối lên cột #2) và **Mã liên kết**, đồng thời cố định `thead` khi cuộn dọc với biến màu nền đặc hỗ trợ cả Light Theme và Dark Theme (kể cả hàng cảnh báo `.warning-red` / `.warning-orange`).
+  - Phân bổ lại thứ tự 18 cột và gán `min-width` cân đối (`Mô tả lỗi` 360–440px, `Nguyên nhân` 240–300px, `Hướng xử lý` 260–320px, `Ghi chú IT` 190–250px, `Khoa phòng` 185px, `Họ tên` 170px).
+  - Bổ sung bộ lọc **`Nhóm lỗi`** (`#loi_filter_group` phân loại theo `MA_MAY`, `VI_TINH`, `THAU_THUOC`, `LOI_CHUNG` bằng `classifyLoiGroup()` đồng bộ với `ma_may_lookup_service.classify_loi_sheet()` kèm đếm số dòng), **`Mã lỗi`** (`#loi_filter_code` đổ động theo dữ liệu tải), và nút **`Đặt lại lọc`** (`resetLoiFilters()`).
+- `tests/test_safety_and_regression.py`:
+  - Thêm `test_his_readonly_and_tab3_loi_ui_filters()` kiểm tra gỡ bỏ `run_update_sql` / `execute_reset` và xác minh cấu trúc mới của `#loiTableWrapper`, sticky columns, thứ tự cột `Hành động` trước `Mô tả lỗi`, và các bộ lọc Tab 3.
+- `Project.md`, `INSTALL_WEB.md`, `xml_validation_tool_spec.md`: đồng bộ tài liệu.
+
+### Nghiệp vụ ảnh hưởng
+- Không thay đổi luồng nghiệp vụ đối soát, trạng thái `Record`, hay quy trình B/C/B+C; việc lọc theo nhóm lỗi / mã lỗi tích hợp trực tiếp với nút Check All và `Lấy Script Reset ca lỗi`.
+
+### Kiểm tra
+- `.\.venv\Scripts\python.exe -m py_compile web_app/services/his_service.py web_app/main.py`
+- `.\.venv\Scripts\python.exe tests\test_xml_v2.py`
+- `.\.venv\Scripts\python.exe tests\test_safety_and_regression.py`
+- `.\.venv\Scripts\python.exe tests\test_validation_integration.py`
+
+### Lưu ý cho phiên sau
+- Các thay đổi gần đây (`#b_nam`, `B >> C >> Đối soát`, gỡ hàm ghi HIS và cải tổ Tab 3) đang nằm trên working tree local (chưa commit/push nếu người dùng chưa yêu cầu push).
+
+## 2026-12-13 08:50 - Antigravity (Bổ Sung Ô Năm Quyết Toán `#b_nam` & Nút Chạy Gộp Liên Hoàn `B >> C >> Đối Soát`)
+
+### Mục tiêu
+- Hiển thị trực quan ô nhập **Năm quyết toán** (`#b_nam` / `b_nam`) trên cả 3 giao diện (`WebApp /portal-automation`, `portal_downloader`, `client_agent.py`) để người dùng chủ động chọn tháng/năm khi đối soát chéo năm.
+- Bổ sung nút **Chạy gộp B + C + Đối soát** (`startFlowBC` / `start_flow_bc`) chạy tuần tự: **Luồng B $\rightarrow$ Luồng C $\rightarrow$ Nạp & đối soát CSDL 1 lần duy nhất** theo đúng cấu hình đã đặt ở từng luồng (nếu Luồng C trả về `partial`, vẫn tự động chạy Bước 3 và hiển thị cảnh báo gói thiếu ở kết quả cuối).
+
+### Thay đổi
+- `web_app/main.py` & `portal_downloader/downloader_server.py`:
+  - Bổ sung API `POST /api/automation/v2/upload-bc-and-reconcile` nhận đồng thời `listbh_file` và `loi_file` để chạy `compare_records(..., include_errors=True)` 1 lần duy nhất.
+  - Bổ sung API `POST /api/push-bc-to-server` tại `downloader_server.py` gửi đồng thời cả `listbh.xlsx` + `HoSoLoiChiTiet.xlsx` lên Server (timeout 600s).
+- `web_app/templates/portal_automation.html` & `portal_downloader/templates/index.html`:
+  - Hiển thị ô **`Năm quyết toán`** (`#b_nam`, 2020–2100) cạnh `#b_thang`, nâng cấp `syncDateRangeWithMonthYear()` đồng bộ khoảng ngày `sync_fromDate`–`sync_toDate` theo đúng Tháng/Năm đã chọn, truyền `nam` khi chạy Luồng B.
+  - Thêm thẻ chạy liên hoàn **`🚀 CHẠY GỘP B + C + ĐỐI SOÁT`** với `#bcConfigSummary` cập nhật thời gian thực, nút `#btnStopFlowBC`, và hàm `startFlowBC()` thực thi 3 bước liên hoàn (Phương án 2: tiếp tục sang Bước 3 ngay cả khi Luồng C trả `partial` kèm cảnh báo gói thiếu).
+- `client_runner/client_agent.py`:
+  - Thêm `self.b_nam`, ô nhập `Năm:` cạnh `Tháng (B):`, nút `🚀 Chạy gộp B + C + Đối soát`, hàm `start_flow_bc()` / `_run_flow_bc_worker()`, và helper `_set_action_buttons_state()`.
+- `tests/test_safety_and_regression.py`:
+  - Mở rộng `test_automation_flow_b_c_reliability()` xác minh route mới và `#b_nam`, `startFlowBC`, `b_nam`, `start_flow_bc` trên cả 3 giao diện.
+- `Project.md`, `INSTALL_WEB.md`, `xml_validation_tool_spec.md`: đồng bộ tài liệu.
+
+### Nghiệp vụ ảnh hưởng
+- Người dùng chọn trực tiếp Năm/Tháng trên giao diện và vận hành toàn bộ quy trình B $\rightarrow$ C $\rightarrow$ Đối soát chỉ bằng 1 click chuột, không mất công chạy tay từng luồng hay nhập Captcha lại ở Bước 2.
+
+### Kiểm tra
+- `.\.venv\Scripts\python.exe -m py_compile web_app/main.py portal_downloader/downloader_server.py client_runner/client_agent.py` $\rightarrow$ PASSED.
+- `.\.venv\Scripts\python.exe tests\test_xml_v2.py` $\rightarrow$ 10/10 PASSED.
+- `.\.venv\Scripts\python.exe tests\test_safety_and_regression.py` $\rightarrow$ 16/16 PASSED.
+- `.\.venv\Scripts\python.exe tests\test_validation_integration.py` $\rightarrow$ PASSED.
+
 ## 2026-12-12 08:25 - Antigravity (Gia Cố Luồng Automation B & C: Chống Thiếu Dữ Liệu, Vượt Trang >10, Xác Thực XLSX & Đồng Bộ `client_agent.py`)
 
 ### Mục tiêu

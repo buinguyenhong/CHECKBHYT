@@ -594,11 +594,11 @@
                     <div class="form-grid" style="margin-bottom: 0;">
                         <div class="form-group">
                             <label for="sync_fromDate">Từ ngày (Ngày ra viện / Khám):</label>
-                            <input type="date" id="sync_fromDate" class="form-control">
+                            <input type="date" id="sync_fromDate" class="form-control" oninput="updateBCSummary()" onchange="updateBCSummary()">
                         </div>
                         <div class="form-group">
                             <label for="sync_toDate">Đến ngày (Ngày ra viện / Khám):</label>
-                            <input type="date" id="sync_toDate" class="form-control">
+                            <input type="date" id="sync_toDate" class="form-control" oninput="updateBCSummary()" onchange="updateBCSummary()">
                         </div>
                         <div class="form-group full">
                             <span style="font-size: 11px; color: var(--text-secondary); line-height: 1.4;">
@@ -606,6 +606,28 @@
                             </span>
                         </div>
                     </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- THANH CHẠY LIÊN HOÀN B + C + ĐỐI SOÁT -->
+        <div class="card" style="margin-bottom: 18px; border-color: rgba(16, 185, 129, 0.35); background: linear-gradient(135deg, rgba(16, 185, 129, 0.08), rgba(59, 130, 246, 0.06)); padding: 14px 18px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;">
+                <div style="flex: 1; min-width: 280px;">
+                    <div style="font-size: 0.95rem; font-weight: 800; color: var(--text-primary); display: flex; align-items: center; gap: 8px;">
+                        <span>🚀</span> Chạy liên hoàn: Luồng B &gt;&gt; Luồng C &gt;&gt; Nạp Đối Soát
+                    </div>
+                    <div id="bcConfigSummary" style="font-size: 12px; color: var(--text-secondary); margin-top: 4px; line-height: 1.5;">
+                        Đang tải cấu hình...
+                    </div>
+                </div>
+                <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                    <button id="btnRunFlowBC" class="btn-action btn-success" onclick="startFlowBC()" style="width: auto; margin-bottom: 0; padding: 10px 18px; font-size: 13.5px;">
+                        <span>🚀</span> CHẠY GỘP B + C + ĐỐI SOÁT
+                    </button>
+                    <button id="btnStopFlowBC" class="btn-action btn-danger" onclick="stopCurrentFlow()" style="display: none; width: auto; margin-bottom: 0; padding: 10px 16px; font-size: 13.5px;">
+                        <span>🛑</span> DỪNG CHUỖI B+C
+                    </button>
                 </div>
             </div>
         </div>
@@ -639,14 +661,14 @@
                         </div>
                         <div class="form-group">
                             <label for="c_filterCol5">Bộ lọc Cột 5 (Lỗi):</label>
-                            <input type="text" id="c_filterCol5" class="form-control" value="1">
+                            <input type="text" id="c_filterCol5" class="form-control" value="1" oninput="updateBCSummary()" onchange="updateBCSummary()">
                         </div>
                         <div class="form-group">
                             <label>Phạm vi STT cần tải:</label>
                             <div class="row-inputs">
-                                <input type="number" id="c_fromSTT" class="form-control" value="1" min="1" placeholder="Từ">
+                                <input type="number" id="c_fromSTT" class="form-control" value="1" min="1" placeholder="Từ" oninput="updateBCSummary()" onchange="updateBCSummary()">
                                 <span style="font-weight:bold; color:var(--text-secondary);">đến</span>
-                                <input type="number" id="c_toSTT" class="form-control" value="100" min="1" placeholder="Đến">
+                                <input type="number" id="c_toSTT" class="form-control" value="100" min="1" placeholder="Đến" oninput="updateBCSummary()" onchange="updateBCSummary()">
                             </div>
                         </div>
                     </div>
@@ -674,15 +696,19 @@
                     <div class="form-grid">
                         <div class="form-group">
                             <label for="b_thang">Tháng quyết toán (1 - 12):</label>
-                            <input type="number" id="b_thang" class="form-control" min="1" max="12" placeholder="Ví dụ: 10" oninput="syncDateRangeWithMonth(this.value)" onchange="syncDateRangeWithMonth(this.value)" style="font-weight:700; font-size:15px; color:var(--primary);">
+                            <input type="number" id="b_thang" class="form-control" min="1" max="12" placeholder="Ví dụ: 12" oninput="syncDateRangeWithMonthYear(); updateBCSummary();" onchange="syncDateRangeWithMonthYear(); updateBCSummary();" style="font-weight:700; font-size:15px; color:var(--primary);">
                         </div>
                         <div class="form-group">
+                            <label for="b_nam">Năm quyết toán:</label>
+                            <input type="number" id="b_nam" class="form-control" min="2020" max="2100" placeholder="Ví dụ: 2026" oninput="syncDateRangeWithMonthYear(); updateBCSummary();" onchange="syncDateRangeWithMonthYear(); updateBCSummary();" style="font-weight:700; font-size:15px; color:var(--primary);">
+                        </div>
+                        <div class="form-group full">
                             <label>Phạm vi tải trên Cổng BHYT:</label>
-                            <input type="text" class="form-control" value="Toàn bộ hồ sơ của tháng đã chọn (Timeout 20 phút)" disabled style="color:var(--success); font-weight:600; font-size:12px;">
+                            <input type="text" class="form-control" value="Toàn bộ hồ sơ của Tháng/Năm đã chọn (Timeout 20 phút)" disabled style="color:var(--success); font-weight:600; font-size:12px;">
                         </div>
                         <div class="form-group full" style="margin-top: 4px;">
                             <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-weight:600; color:var(--text-primary); text-transform:none;">
-                                <input type="checkbox" id="b_taiChuaDeNghi" style="width:18px; height:18px; cursor:pointer;">
+                                <input type="checkbox" id="b_taiChuaDeNghi" style="width:18px; height:18px; cursor:pointer;" onchange="updateBCSummary()">
                                 <span>Tải gộp cả hồ sơ "Chưa đề nghị thanh toán" vào file listbh.xlsx</span>
                             </label>
                             <span style="font-size:11px; color:var(--text-secondary); margin-left:26px; display:block; margin-top:2px;">
@@ -847,17 +873,23 @@
             localStorage.setItem('theme', next);
         }
 
+        let bcChainAborted = false;
+
         function setRunningState(isRunning, flowName = '') {
             const btnStopC = document.getElementById('btnStopFlowC');
             const btnStopB = document.getElementById('btnStopFlowB');
             const btnStopH = document.getElementById('btnStopFlowHeader');
+            const btnRunBC = document.getElementById('btnRunFlowBC');
+            const btnStopBC = document.getElementById('btnStopFlowBC');
             const disp = isRunning ? 'flex' : 'none';
             if (btnStopC) btnStopC.style.display = disp;
             if (btnStopB) btnStopB.style.display = disp;
             if (btnStopH) btnStopH.style.display = disp;
+            if (btnStopBC) btnStopBC.style.display = (isRunning && String(flowName).includes('B + C')) ? 'inline-flex' : 'none';
 
             btnRunFlowC.disabled = isRunning;
             btnRunFlowB.disabled = isRunning;
+            if (btnRunBC) btnRunBC.disabled = isRunning;
 
             if (isRunning) {
                 statusBadge.className = 'badge badge-running';
@@ -869,6 +901,7 @@
             if (!confirm('Bạn có chắc chắn muốn DỪNG tiến trình đang chạy? Tác vụ sẽ bị hủy và trình duyệt sẽ đóng lại.')) {
                 return;
             }
+            bcChainAborted = true;
             appendLog('🛑 Đang gửi yêu cầu dừng tiến trình lên máy chủ...');
             try {
                 const res = await fetch('/api/automation/v2/stop', { method: 'POST' });
@@ -1020,6 +1053,9 @@
 
             const bThangInp = document.getElementById('b_thang');
             if (bThangInp && !bThangInp.value) bThangInp.value = now.getMonth() + 1;
+            const bNamInp = document.getElementById('b_nam');
+            if (bNamInp && !bNamInp.value) bNamInp.value = now.getFullYear();
+            updateBCSummary();
         }
 
         function setDateRange(type) {
@@ -1039,15 +1075,21 @@
                 fromInp.value = firstDayStr;
                 toInp.value = todayStr;
             }
+            updateBCSummary();
         }
 
-        function syncDateRangeWithMonth(thangVal) {
-            const m = parseInt(thangVal, 10);
+        function syncDateRangeWithMonthYear() {
+            const bThangInp = document.getElementById('b_thang');
+            const bNamInp = document.getElementById('b_nam');
+            const m = parseInt(bThangInp ? bThangInp.value : '', 10);
             if (isNaN(m) || m < 1 || m > 12) return;
+
             const now = new Date();
-            let yyyy = now.getFullYear();
-            if (m > now.getMonth() + 1) {
-                yyyy -= 1;
+            let yyyy = parseInt(bNamInp ? bNamInp.value : '', 10);
+            if (isNaN(yyyy) || yyyy < 2020 || yyyy > 2100) {
+                yyyy = now.getFullYear();
+                if (m > now.getMonth() + 1) yyyy -= 1;
+                if (bNamInp) bNamInp.value = yyyy;
             }
             const mm = String(m).padStart(2, '0');
             const fromStr = `${yyyy}-${mm}-01`;
@@ -1063,16 +1105,43 @@
             const toInp = document.getElementById('sync_toDate');
             if (fromInp) fromInp.value = fromStr;
             if (toInp) toInp.value = toStr;
+            updateBCSummary();
+        }
+
+        function syncDateRangeWithMonth(thangVal) {
+            syncDateRangeWithMonthYear();
+        }
+
+        function updateBCSummary() {
+            const el = document.getElementById('bcConfigSummary');
+            if (!el) return;
+            const m = document.getElementById('b_thang')?.value || (new Date().getMonth() + 1);
+            const y = document.getElementById('b_nam')?.value || new Date().getFullYear();
+            const merged = document.getElementById('b_taiChuaDeNghi')?.checked ? 'Có' : 'Không';
+            const col5 = document.getElementById('c_filterCol5')?.value.trim() || '1';
+            const s1 = document.getElementById('c_fromSTT')?.value || '1';
+            const s2 = document.getElementById('c_toSTT')?.value || '100';
+            const fd = document.getElementById('sync_fromDate')?.value || '-';
+            const td = document.getElementById('sync_toDate')?.value || '-';
+            el.innerHTML = `<strong>B:</strong> Tháng <b>${m}/${y}</b> (Gộp Chưa ĐN: <b>${merged}</b>) &nbsp;&raquo;&nbsp; <strong>C:</strong> Cột 5=<b>${col5}</b>, STT <b>${s1}–${s2}</b> &nbsp;&raquo;&nbsp; <strong>Đối soát:</strong> <b>${fd}</b> đến <b>${td}</b>`;
         }
         initDateRanges();
 
-        function showCompletionModal(title, msg, filename, count, downloadUrl) {
+        function showCompletionModal(title, msg, filename, count, downloadUrl, alreadyReconciled = false) {
             document.getElementById('completionModalTitle').textContent = title;
             document.getElementById('completionModalMsg').textContent = msg;
             document.getElementById('completionModalFilename').textContent = filename;
             document.getElementById('completionModalCount').textContent = count;
             const btnDl = document.getElementById('completionBtnDownload');
             if (btnDl) btnDl.href = downloadUrl;
+            const btnImp = document.getElementById('completionBtnImport');
+            const subEl = document.getElementById('completionModalSub');
+            if (btnImp) btnImp.style.display = alreadyReconciled ? 'none' : 'inline-flex';
+            if (subEl) {
+                subEl.textContent = alreadyReconciled
+                    ? 'Chuỗi liên hoàn B >> C >> Đối soát đã hoàn tất tự động trên CSDL HIS.'
+                    : 'Bạn có thể tải tệp ngay hoặc nạp vào CSDL đối soát.';
+            }
             const modal = document.getElementById('completionModal');
             if (modal) modal.style.display = 'flex';
         }
@@ -1160,7 +1229,9 @@
         // KÍCH HOẠT LUỒNG B MỚI
         async function startFlowB() {
             const thangInp = document.getElementById('b_thang');
+            const namInp = document.getElementById('b_nam');
             const thangVal = thangInp && thangInp.value ? thangInp.value.trim() : String(new Date().getMonth() + 1);
+            const namVal = namInp && namInp.value ? namInp.value.trim() : String(new Date().getFullYear());
             const taiChuaDeNghi = document.getElementById('b_taiChuaDeNghi') ? document.getElementById('b_taiChuaDeNghi').checked : false;
 
             const payload = {
@@ -1169,12 +1240,13 @@
                 password: document.getElementById('common_password').value,
                 clientToken: myClientToken,
                 thang: thangVal,
+                nam: namVal,
                 taiChuaDeNghi: taiChuaDeNghi
             };
 
             setRunningState(true, 'B');
             resultPanel.classList.remove('active');
-            appendLog(`\n--- BẮT ĐẦU LUỒNG B (NATIVE BROWSER - TẢI THÁNG ${thangVal}, GỘP CHƯA ĐỀ NGHỊ: ${taiChuaDeNghi ? 'CÓ' : 'KHÔNG'}) ---`);
+            appendLog(`\n--- BẮT ĐẦU LUỒNG B (NATIVE BROWSER - TẢI THÁNG ${thangVal}/${namVal}, GỘP CHƯA ĐỀ NGHỊ: ${taiChuaDeNghi ? 'CÓ' : 'KHÔNG'}) ---`);
 
             try {
                 const res = await fetch('/api/automation/v2/flow-b', {
@@ -1188,7 +1260,7 @@
                     statusBadge.className = 'badge badge-success';
                     statusBadge.textContent = 'Thành công';
                     
-                    document.getElementById('resultTitle').textContent = `TẢI THÀNH CÔNG DANH SÁCH ĐỀ NGHỊ THANH TOÁN (listbh.xlsx - THÁNG ${data.month || thangVal})`;
+                    document.getElementById('resultTitle').textContent = `TẢI THÀNH CÔNG DANH SÁCH ĐỀ NGHỊ THANH TOÁN (listbh.xlsx - THÁNG ${data.month || thangVal}/${data.year || namVal})`;
                     document.getElementById('statFiles').textContent = data.merged ? 2 : 1;
                     document.getElementById('statRecords').textContent = data.rows || 0;
                     document.getElementById('statDuplicates').textContent = 0;
@@ -1199,7 +1271,7 @@
 
                     showCompletionModal(
                         'HOÀN TẤT TẢI DANH SÁCH ĐỀ NGHỊ (LUỒNG B)!',
-                        data.message || `Đã xuất và tải thành công danh sách đề nghị thanh toán Tháng ${data.month || thangVal}.`,
+                        data.message || `Đã xuất và tải thành công danh sách đề nghị thanh toán Tháng ${data.month || thangVal}/${data.year || namVal}.`,
                         'listbh.xlsx',
                         `${data.rows || 0} hồ sơ`,
                         '/api/automation/v2/download-file?file_type=listbh'
@@ -1216,6 +1288,160 @@
                 statusBadge.textContent = 'Lỗi';
                 appendLog(`❌ Lỗi thực thi: ${err.message}`);
                 alert(`Lỗi thực thi Luồng B: ${err.message}`);
+            } finally {
+                setRunningState(false);
+            }
+        }
+
+        // CHẠY GỘP B + C + ĐỐI SOÁT LIÊN HOÀN
+        async function startFlowBC() {
+            const fromDate = document.getElementById('sync_fromDate')?.value;
+            const toDate = document.getElementById('sync_toDate')?.value;
+            if (!fromDate || !toDate) {
+                alert('Vui lòng chọn khoảng ngày đối soát CSDL trước khi chạy chuỗi B + C!');
+                return;
+            }
+
+            const thangVal = document.getElementById('b_thang')?.value.trim() || String(new Date().getMonth() + 1);
+            const namVal = document.getElementById('b_nam')?.value.trim() || String(new Date().getFullYear());
+            const taiChuaDeNghi = document.getElementById('b_taiChuaDeNghi')?.checked || false;
+            const filterCol5 = document.getElementById('c_filterCol5')?.value.trim() || '1';
+            const fromSTT = parseInt(document.getElementById('c_fromSTT')?.value, 10) || 1;
+            const toSTT = parseInt(document.getElementById('c_toSTT')?.value, 10) || 100;
+            const commonCreds = {
+                maCoSoKCB: document.getElementById('common_maCSKCB').value.trim(),
+                username: document.getElementById('common_username').value.trim(),
+                password: document.getElementById('common_password').value,
+                clientToken: myClientToken
+            };
+
+            bcChainAborted = false;
+            resultPanel.classList.remove('active');
+            setRunningState(true, 'B + C (Bước 1/3: Luồng B)');
+            appendLog(`\n================ BẮT ĐẦU CHUỖI LIÊN HOÀN B >> C >> ĐỐI SOÁT ================`);
+            appendLog(`▶ Bước 1/3: Chạy Luồng B (Tháng ${thangVal}/${namVal}, Gộp Chưa ĐN: ${taiChuaDeNghi ? 'CÓ' : 'KHÔNG'})...`);
+
+            try {
+                // BƯỚC 1/3: LUỒNG B
+                const resB = await fetch('/api/automation/v2/flow-b', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        ...commonCreds,
+                        thang: thangVal,
+                        nam: namVal,
+                        taiChuaDeNghi: taiChuaDeNghi
+                    })
+                });
+                const dataB = await resB.json();
+                if (dataB.status === 'stopped' || bcChainAborted) {
+                    statusBadge.className = 'badge badge-idle';
+                    statusBadge.textContent = 'Đã dừng';
+                    appendLog('🛑 Đã dừng chuỗi B + C tại Bước 1 (Luồng B).');
+                    return;
+                }
+                if (!resB.ok || dataB.status !== 'success') {
+                    throw new Error(dataB.detail || dataB.message || 'Lỗi tại Bước 1 (Luồng B)');
+                }
+                appendLog(`✅ Bước 1/3 hoàn tất: listbh.xlsx (${dataB.rows || 0} bản ghi, Tháng ${dataB.month || thangVal}/${dataB.year || namVal}).`);
+
+                // BƯỚC 2/3: LUỒNG C
+                statusBadge.className = 'badge badge-running';
+                statusBadge.textContent = 'Bước 2/3: Đang chạy Luồng C...';
+                appendLog(`\n▶ Bước 2/3: Chạy Luồng C (Cột 5 = '${filterCol5}', STT ${fromSTT} -> ${toSTT})...`);
+
+                const resC = await fetch('/api/automation/v2/flow-c', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        ...commonCreds,
+                        filterCol5: filterCol5,
+                        fromSTT: fromSTT,
+                        toSTT: toSTT
+                    })
+                });
+                const dataC = await resC.json();
+                if (dataC.status === 'stopped' || bcChainAborted) {
+                    statusBadge.className = 'badge badge-idle';
+                    statusBadge.textContent = 'Đã dừng';
+                    appendLog('🛑 Đã dừng chuỗi B + C tại Bước 2 (Luồng C).');
+                    return;
+                }
+                if (!resC.ok || (dataC.status !== 'success' && dataC.status !== 'partial')) {
+                    throw new Error(dataC.detail || dataC.message || 'Lỗi tại Bước 2 (Luồng C)');
+                }
+
+                const isPartialC = (dataC.status === 'partial');
+                const failedCntC = dataC.failed_count || 0;
+                const summaryC = dataC.summary || {};
+                const failedFileCntC = summaryC.failed_file_count || 0;
+                if (isPartialC) {
+                    appendLog(`⚠️ Bước 2/3 hoàn tất có cảnh báo thiếu (${failedCntC} gói tải lỗi / ${failedFileCntC} file hỏng). Theo cấu hình, vẫn tiếp tục sang Bước 3 (Nạp & đối soát)...`);
+                } else {
+                    appendLog(`✅ Bước 2/3 hoàn tất: HoSoLoiChiTiet.xlsx (${summaryC.unique_records || 0} dòng lỗi duy nhất).`);
+                }
+
+                // BƯỚC 3/3: NẠP VÀ ĐỐI SOÁT CSDL (1 LẦN DUY NHẤT VỚI CẢ listbh + HoSoLoiChiTiet)
+                statusBadge.className = 'badge badge-running';
+                statusBadge.textContent = 'Bước 3/3: Đang nạp & đối soát CSDL...';
+                appendLog(`\n▶ Bước 3/3: Nạp listbh.xlsx + HoSoLoiChiTiet.xlsx và đối soát CSDL HIS (${fromDate} đến ${toDate})...`);
+
+                const resSync = await fetch('/api/automation/v2/import-to-system', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        flow: 'C',
+                        fromDate: fromDate,
+                        toDate: toDate
+                    })
+                });
+                const dataSync = await resSync.json();
+                if (!resSync.ok || dataSync.status !== 'success') {
+                    throw new Error(dataSync.detail || dataSync.message || 'Lỗi tại Bước 3 (Đối soát CSDL)');
+                }
+
+                const stats = dataSync.compare_result || {};
+                statusBadge.className = isPartialC ? 'badge badge-error' : 'badge badge-success';
+                statusBadge.textContent = isPartialC ? `Hoàn tất B+C (thiếu ${failedCntC} gói C)` : 'Hoàn tất B + C + Đối soát';
+
+                document.getElementById('resultTitle').textContent = isPartialC
+                    ? `HOÀN TẤT B+C CÓ CẢNH BÁO (${failedCntC} gói lỗi C)`
+                    : 'HOÀN TẤT LIÊN HOÀN B >> C >> ĐỐI SOÁT';
+                document.getElementById('statFiles').textContent = `${dataB.merged ? 2 : 1} + ${summaryC.total_files || dataC.downloaded_count || 0}`;
+                document.getElementById('statRecords').textContent = `${dataB.rows || 0} / ${summaryC.unique_records || 0}`;
+                document.getElementById('statDuplicates').textContent = summaryC.duplicates_removed || 0;
+                btnDownloadFile.href = '/api/automation/v2/download-file?file_type=error_detail';
+                resultPanel.classList.add('active');
+
+                appendLog(`✅ Bước 3/3 hoàn tất đối soát CSDL!`);
+                appendLog(`📊 Tổng hợp: listbh=${dataB.rows || 0} ca | Lỗi C=${summaryC.unique_records || 0} dòng | Tổng SQL=${stats.total || 0} | Đã gửi=${stats.sent || 0} | Lỗi=${stats.loi || 0} | FAIL=${stats.fail || 0}`);
+                if (isPartialC) {
+                    const failedListStr = (dataC.failed_records || []).map(x => `STT ${x.stt}: ${x.maGD}`).join(', ');
+                    appendLog(`⚠️ CẢNH BÁO GÓI THIẾU Ở LUỒNG C: ${failedCntC} gói tải lỗi (${failedListStr || 'Xem log'}), ${failedFileCntC} file hỏng.`);
+                }
+                appendLog(`================ HOÀN TẤT TOÀN BỘ CHUỖI B + C + ĐỐI SOÁT ================`);
+
+                const modalTitle = isPartialC
+                    ? `HOÀN TẤT B + C + ĐỐI SOÁT (CÓ CẢNH BÁO THIẾU ${failedCntC} GÓI)`
+                    : 'HOÀN TẤT CHUỖI B >> C >> ĐỐI SOÁT!';
+                const modalMsg = `Bước 1 (B - ${dataB.month || thangVal}/${dataB.year || namVal}): ${dataB.rows || 0} ca | `
+                    + `Bước 2 (C): ${summaryC.unique_records || 0} lỗi | `
+                    + `Bước 3 (Đối soát ${fromDate}→${toDate}): Tổng ${stats.total || 0}, Gửi ${stats.sent || 0}, Lỗi ${stats.loi || 0}, FAIL ${stats.fail || 0}.`
+                    + (isPartialC ? ` ⚠️ CẢNH BÁO: Luồng C có ${failedCntC} gói tải lỗi / ${failedFileCntC} file hỏng.` : '');
+
+                showCompletionModal(
+                    modalTitle,
+                    modalMsg,
+                    'listbh.xlsx + HoSoLoiChiTiet.xlsx',
+                    `Lỗi: ${stats.loi || 0} ca | FAIL: ${stats.fail || 0} ca`,
+                    '/api/automation/v2/download-file?file_type=error_detail',
+                    true
+                );
+            } catch (err) {
+                statusBadge.className = 'badge badge-error';
+                statusBadge.textContent = 'Lỗi chuỗi B+C';
+                appendLog(`❌ Lỗi chuỗi B + C: ${err.message}`);
+                alert(`Lỗi thực thi chuỗi B + C: ${err.message}`);
             } finally {
                 setRunningState(false);
             }

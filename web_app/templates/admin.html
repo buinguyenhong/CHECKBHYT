@@ -81,6 +81,12 @@
             --status-resolved: #34d399;
             --status-resolved-bg: rgba(52, 211, 153, 0.1);
             --status-resolved-border: rgba(52, 211, 153, 0.15);
+
+            --th-solid-bg: #111b33;
+            --sticky-cell-bg: #121c33;
+            --sticky-hover-bg: #182542;
+            --sticky-warn-red-bg: #3b1c2a;
+            --sticky-warn-orange-bg: #3d2d17;
         }
 
         html[data-theme="light"] {
@@ -154,6 +160,12 @@
             --status-resolved: #059669;
             --status-resolved-bg: #f0fdf4;
             --status-resolved-border: #dcfce7;
+
+            --th-solid-bg: #f1f5f9;
+            --sticky-cell-bg: #ffffff;
+            --sticky-hover-bg: #f0fdf4;
+            --sticky-warn-red-bg: #fee2e2;
+            --sticky-warn-orange-bg: #fef3c7;
         }
 
         * {
@@ -843,13 +855,110 @@
             background: var(--text-secondary);
         }
         
-        /* CSS Overrides for tab_loi errors table compact view */
+        /* CSS Overrides for tab_loi errors table: horizontal scroll + sticky columns + balanced widths */
+        #loiTableWrapper {
+            overflow: auto;
+            max-inline-size: 100%;
+            max-block-size: min(68vh, 720px);
+            border-radius: 10px;
+            border: 1px solid var(--border-color);
+            position: relative;
+        }
+        #loiTableWrapper:focus-visible {
+            outline: 2px solid var(--primary);
+            outline-offset: 2px;
+        }
         #loiTable {
+            border-collapse: separate;
+            border-spacing: 0;
+            width: max-content;
+            min-width: 100%;
             font-size: 12.5px !important;
         }
         #loiTable th, #loiTable td {
-            padding: 8px 10px !important;
+            padding: 9px 11px !important;
             vertical-align: top;
+            border-bottom: 1px solid var(--border-color);
+        }
+        #loiTable thead {
+            position: sticky;
+            inset-block-start: 0;
+            z-index: 4;
+        }
+        #loiTable thead th {
+            background: var(--th-solid-bg);
+            white-space: nowrap;
+            box-shadow: inset 0 -1px 0 var(--border-color);
+        }
+        #loiTable .loi-sticky-1 {
+            position: sticky;
+            inset-inline-start: 0;
+            min-width: 46px;
+            width: 46px;
+            text-align: center;
+        }
+        #loiTable .loi-sticky-2 {
+            position: sticky;
+            inset-inline-start: 46px;
+            min-width: 162px;
+            width: 162px;
+            white-space: nowrap;
+        }
+        #loiTable .loi-sticky-3 {
+            position: sticky;
+            inset-inline-start: 208px;
+            min-width: 138px;
+            width: 138px;
+            white-space: nowrap;
+            box-shadow: 4px 0 10px -4px rgba(0, 0, 0, 0.25);
+        }
+        #loiTable thead th.loi-sticky-1,
+        #loiTable thead th.loi-sticky-2,
+        #loiTable thead th.loi-sticky-3 {
+            z-index: 6;
+            background: var(--th-solid-bg);
+        }
+        #loiTable tbody td.loi-sticky-1,
+        #loiTable tbody td.loi-sticky-2,
+        #loiTable tbody td.loi-sticky-3 {
+            position: sticky;
+            z-index: 2;
+            background: var(--sticky-cell-bg);
+        }
+        #loiTable tbody tr:hover td.loi-sticky-1,
+        #loiTable tbody tr:hover td.loi-sticky-2,
+        #loiTable tbody tr:hover td.loi-sticky-3 {
+            background: var(--sticky-hover-bg);
+        }
+        #loiTable tbody tr.warning-red td.loi-sticky-1,
+        #loiTable tbody tr.warning-red td.loi-sticky-2,
+        #loiTable tbody tr.warning-red td.loi-sticky-3 {
+            background: var(--sticky-warn-red-bg) !important;
+        }
+        #loiTable tbody tr.warning-orange td.loi-sticky-1,
+        #loiTable tbody tr.warning-orange td.loi-sticky-2,
+        #loiTable tbody tr.warning-orange td.loi-sticky-3 {
+            background: var(--sticky-warn-orange-bg) !important;
+        }
+        #loiTable .loi-col-stt { min-width: 52px; text-align: center; }
+        #loiTable .loi-col-maloi { min-width: 120px; white-space: nowrap; }
+        #loiTable .loi-col-motaloi { min-width: 360px; max-width: 440px; }
+        #loiTable .loi-col-status { min-width: 115px; white-space: nowrap; }
+        #loiTable .loi-col-hoten { min-width: 170px; max-width: 220px; }
+        #loiTable .loi-col-khoa { min-width: 185px; max-width: 235px; }
+        #loiTable .loi-col-cause { min-width: 240px; max-width: 300px; }
+        #loiTable .loi-col-resolution { min-width: 260px; max-width: 320px; }
+        #loiTable .loi-col-note { min-width: 190px; max-width: 250px; }
+        #loiTable .loi-col-loaica { min-width: 96px; white-space: nowrap; }
+        #loiTable .loi-col-ngay { min-width: 108px; white-space: nowrap; }
+        #loiTable .loi-col-mayte { min-width: 115px; white-space: nowrap; }
+        #loiTable .loi-col-mathe { min-width: 158px; white-space: nowrap; }
+        #loiTable .loi-col-money { min-width: 126px; white-space: nowrap; text-align: right; }
+        .loi-actions-wrap {
+            display: inline-flex;
+            gap: 5px;
+            align-items: center;
+            white-space: nowrap;
         }
         #loiTable td.wrap-cell {
             white-space: normal !important;
@@ -1186,53 +1295,70 @@
                 </div>
             </div>
             
-            <!-- Search bar -->
-            <div style="display:flex; gap:15px; align-items:center; background:rgba(255,255,255,0.02); border:1px solid var(--border-color); padding:12px 16px; border-radius:8px; margin-bottom:15px; flex-wrap:wrap;">
-                <div style="display:flex; align-items:center; gap:8px;">
-                    <label style="font-size:13px; color:var(--text-secondary); white-space:nowrap;">Khoa ĐTrị:</label>
-                    <select id="loi_filter_dept" class="form-control" style="width:180px; padding:6px 10px;" onchange="filterLoiTable()">
+            <!-- Search & filter bar -->
+            <div style="display:flex; gap:12px; align-items:center; background:rgba(255,255,255,0.02); border:1px solid var(--border-color); padding:12px 16px; border-radius:8px; margin-bottom:15px; flex-wrap:wrap;">
+                <div style="display:flex; align-items:center; gap:6px;">
+                    <label for="loi_filter_dept" style="font-size:13px; color:var(--text-secondary); white-space:nowrap;">Khoa ĐTrị:</label>
+                    <select id="loi_filter_dept" class="form-control" style="width:165px; padding:6px 10px;" onchange="filterLoiTable()">
                         <option value="All">Tất cả các khoa</option>
                     </select>
                 </div>
-                <div style="display:flex; align-items:center; gap:8px;">
-                    <label style="font-size:13px; color:var(--text-secondary); white-space:nowrap;">Khoa thực hiện:</label>
-                    <select id="loi_filter_kth" class="form-control" style="width:180px; padding:6px 10px;" onchange="filterLoiTable()">
+                <div style="display:flex; align-items:center; gap:6px;">
+                    <label for="loi_filter_kth" style="font-size:13px; color:var(--text-secondary); white-space:nowrap;">Khoa TH:</label>
+                    <select id="loi_filter_kth" class="form-control" style="width:165px; padding:6px 10px;" onchange="filterLoiTable()">
                         <option value="All">Tất cả khoa TH</option>
                     </select>
                 </div>
-                
-                <div style="display:flex; align-items:center; gap:8px; margin-left:auto;">
-                    <label style="font-size:13px; color:var(--text-secondary); white-space:nowrap;">Tìm kiếm nhanh:</label>
-                    <input type="text" id="loi_search" class="form-control" style="width:240px; padding:6px 12px;" placeholder="Mã LK, Tên DV, Người TH, Khoa..." oninput="debouncedFilterLoi()">
+                <div style="display:flex; align-items:center; gap:6px;">
+                    <label for="loi_filter_group" style="font-size:13px; color:var(--text-secondary); white-space:nowrap;">Nhóm lỗi:</label>
+                    <select id="loi_filter_group" class="form-control" style="width:215px; padding:6px 10px;" onchange="filterLoiTable()">
+                        <option value="All">Tất cả nhóm lỗi</option>
+                        <option value="MA_MAY">Thiếu/Sai Mã máy (MA_MAY)</option>
+                        <option value="VI_TINH">Vi tính (lệch làm tròn tiền)</option>
+                        <option value="THAU_THUOC">Lỗi thầu thuốc (TT_THAU / MA_THUOC)</option>
+                        <option value="LOI_CHUNG">Lỗi chung khác</option>
+                    </select>
+                </div>
+                <div style="display:flex; align-items:center; gap:6px;">
+                    <label for="loi_filter_code" style="font-size:13px; color:var(--text-secondary); white-space:nowrap;">Mã lỗi:</label>
+                    <select id="loi_filter_code" class="form-control" style="width:155px; padding:6px 10px;" onchange="filterLoiTable()">
+                        <option value="All">Tất cả mã lỗi</option>
+                    </select>
+                </div>
+
+                <div style="display:flex; align-items:center; gap:8px; margin-left:auto; flex-wrap:wrap;">
+                    <label for="loi_search" style="font-size:13px; color:var(--text-secondary); white-space:nowrap;">Tìm nhanh:</label>
+                    <input type="text" id="loi_search" class="form-control" style="width:225px; padding:6px 12px;" placeholder="Mã LK, Tên DV, Người TH, Khoa..." oninput="debouncedFilterLoi()">
+                    <button type="button" class="btn btn-secondary" onclick="resetLoiFilters()" style="padding:6px 12px; font-size:12.5px; white-space:nowrap;">Đặt lại lọc</button>
                 </div>
             </div>
 
-            <div class="table-responsive">
+            <div id="loiTableWrapper" class="table-responsive" tabindex="0" role="region" aria-label="Bảng danh sách dữ liệu lỗi">
                 <table class="data-table" id="loiTable">
                     <thead>
                         <tr>
-                            <th style="width:42px; text-align:center;">
+                            <th class="loi-sticky-1">
                                 <label class="loi-check-label" title="Chọn/bỏ chọn tất cả ca khớp bộ lọc">
                                     <input type="checkbox" id="loiSelectAll" class="loi-case-checkbox" aria-label="Chọn tất cả ca lỗi theo bộ lọc" onchange="toggleSelectAllLoi(this.checked)">
                                 </label>
                             </th>
-                            <th>STT</th>
-                            <th>Mã liên kết</th>
-                            <th>Mã y tế</th>
-                            <th>Họ tên</th>
-                            <th>Mã thẻ</th>
-                            <th>Ngày ra viện</th>
-                            <th>Tổng tiền</th>
-                            <th>Tiền BHYT</th>
-                            <th>Khoa phòng</th>
-                            <th>Loại ca</th>
-                            <th>Mã lỗi</th>
-                            <th>Mô tả lỗi</th>
-                            <th>Nguyên nhân</th>
-                            <th>Hướng xử lý</th>
-                            <th>Ghi chú xử lý IT</th>
-                            <th>Trạng thái</th>
-                            <th>Hành động</th>
+                            <th class="loi-sticky-2">Hành động</th>
+                            <th class="loi-sticky-3">Mã liên kết</th>
+                            <th class="loi-col-stt">STT</th>
+                            <th class="loi-col-maloi">Mã lỗi</th>
+                            <th class="loi-col-motaloi">Mô tả lỗi</th>
+                            <th class="loi-col-status">Trạng thái</th>
+                            <th class="loi-col-hoten">Họ tên</th>
+                            <th class="loi-col-khoa">Khoa phòng</th>
+                            <th class="loi-col-cause">Nguyên nhân</th>
+                            <th class="loi-col-resolution">Hướng xử lý</th>
+                            <th class="loi-col-note">Ghi chú xử lý IT</th>
+                            <th class="loi-col-loaica">Loại ca</th>
+                            <th class="loi-col-ngay">Ngày ra viện</th>
+                            <th class="loi-col-mayte">Mã y tế</th>
+                            <th class="loi-col-mathe">Mã thẻ</th>
+                            <th class="loi-col-money">Tổng tiền</th>
+                            <th class="loi-col-money">Tiền BHYT</th>
                         </tr>
                     </thead>
                     <tbody id="loiBody">
@@ -3313,6 +3439,42 @@
         }
     }
 
+    function classifyLoiGroup(r) {
+        const mlUp = String(r?.maloi || '').toUpperCase();
+        const mtUp = String(r?.motaloi || '').toUpperCase();
+
+        if (mlUp.includes('MA_MAY') || mtUp.includes('MA_MAY') || mtUp.includes('PHẢI CÓ MÃ MÁY ĐI KÈM')) {
+            return 'MA_MAY';
+        }
+        if (
+            mtUp.includes('CHƯA ĐÚNG VỚI') &&
+            ['T_BNCCT', 'T_BHTT', 'T_BNTT', 'T_TONGCHI', 'THANH_TIEN'].some(tok => mtUp.includes(tok))
+        ) {
+            return 'VI_TINH';
+        }
+        if (
+            mlUp.includes('TT_THAU') || mlUp.includes('MA_THUOC') ||
+            mtUp.includes('TT_THAU') || mtUp.includes('MA_THUOC')
+        ) {
+            return 'THAU_THUOC';
+        }
+        return 'LOI_CHUNG';
+    }
+
+    function resetLoiFilters() {
+        const deptEl = document.getElementById('loi_filter_dept');
+        const kthEl = document.getElementById('loi_filter_kth');
+        const groupEl = document.getElementById('loi_filter_group');
+        const codeEl = document.getElementById('loi_filter_code');
+        const searchEl = document.getElementById('loi_search');
+        if (deptEl) deptEl.value = 'All';
+        if (kthEl) kthEl.value = 'All';
+        if (groupEl) groupEl.value = 'All';
+        if (codeEl) codeEl.value = 'All';
+        if (searchEl) searchEl.value = '';
+        filterLoiTable();
+    }
+
     // Fetch Loi Records (Tab 3)
     async function fetchLoiRecords() {
         const fromDate = document.getElementById('sync_from').value;
@@ -3350,12 +3512,18 @@
                     }
                 });
                 
-                // Populate departments & executing departments dropdowns dynamically
+                // Populate departments, executing departments, error groups & error codes dynamically
                 const depts = new Set();
                 const execDepts = new Set();
+                const groupCounts = { MA_MAY: 0, VI_TINH: 0, THAU_THUOC: 0, LOI_CHUNG: 0 };
+                const codeCounts = new Map();
                 data.forEach(r => {
                     if (r.ten_khoa) depts.add(r.ten_khoa);
                     if (r.khoa_thuc_hien) execDepts.add(r.khoa_thuc_hien);
+                    const grp = classifyLoiGroup(r);
+                    groupCounts[grp] = (groupCounts[grp] || 0) + 1;
+                    const codeKey = String(r.maloi || '').trim() || '(Trống)';
+                    codeCounts.set(codeKey, (codeCounts.get(codeKey) || 0) + 1);
                 });
                 
                 const sortedDepts = Array.from(depts).sort();
@@ -3392,6 +3560,40 @@
                     }
                 }
 
+                const groupSelect = document.getElementById('loi_filter_group');
+                if (groupSelect) {
+                    const savedGroup = groupSelect.value || 'All';
+                    groupSelect.innerHTML = `
+                        <option value="All">Tất cả nhóm lỗi (${data.length})</option>
+                        <option value="MA_MAY">Thiếu/Sai Mã máy (MA_MAY) (${groupCounts.MA_MAY})</option>
+                        <option value="VI_TINH">Vi tính (lệch làm tròn tiền) (${groupCounts.VI_TINH})</option>
+                        <option value="THAU_THUOC">Lỗi thầu thuốc (TT_THAU / MA_THUOC) (${groupCounts.THAU_THUOC})</option>
+                        <option value="LOI_CHUNG">Lỗi chung khác (${groupCounts.LOI_CHUNG})</option>
+                    `;
+                    groupSelect.value = Array.from(groupSelect.options).some(o => o.value === savedGroup) ? savedGroup : 'All';
+                }
+
+                const codeSelect = document.getElementById('loi_filter_code');
+                if (codeSelect) {
+                    const savedCode = codeSelect.value || 'All';
+                    const sortedCodes = Array.from(codeCounts.entries()).sort((a, b) => {
+                        if (b[1] !== a[1]) return b[1] - a[1];
+                        return a[0].localeCompare(b[0]);
+                    });
+                    codeSelect.innerHTML = '';
+                    const optAll = document.createElement('option');
+                    optAll.value = 'All';
+                    optAll.textContent = `Tất cả mã lỗi (${data.length})`;
+                    codeSelect.appendChild(optAll);
+                    sortedCodes.forEach(([codeVal, cnt]) => {
+                        const opt = document.createElement('option');
+                        opt.value = codeVal;
+                        opt.textContent = `${codeVal} (${cnt})`;
+                        codeSelect.appendChild(opt);
+                    });
+                    codeSelect.value = Array.from(codeSelect.options).some(o => o.value === savedCode) ? savedCode : 'All';
+                }
+
                 filterLoiTable();
             } else {
                 const text = await res.text();
@@ -3414,12 +3616,19 @@
         const query = (document.getElementById('loi_search')?.value || '').toLowerCase().trim();
         const selectedDept = document.getElementById('loi_filter_dept')?.value || 'All';
         const selectedKth = document.getElementById('loi_filter_kth')?.value || 'All';
+        const selectedGroup = document.getElementById('loi_filter_group')?.value || 'All';
+        const selectedCode = document.getElementById('loi_filter_code')?.value || 'All';
         
         loiPagination.filtered = allLoiRecords.filter(r => {
             const matchesDept = (selectedDept === 'All') || (r.ten_khoa === selectedDept);
             if (!matchesDept) return false;
             const matchesKth = (selectedKth === 'All') || (r.khoa_thuc_hien === selectedKth);
             if (!matchesKth) return false;
+            const matchesGroup = (selectedGroup === 'All') || (classifyLoiGroup(r) === selectedGroup);
+            if (!matchesGroup) return false;
+            const rowCode = String(r.maloi || '').trim() || '(Trống)';
+            const matchesCode = (selectedCode === 'All') || (rowCode === selectedCode);
+            if (!matchesCode) return false;
             if (!query) return true;
             return (r.ma_lk && r.ma_lk.toLowerCase().includes(query)) ||
                    (r.ma_y_te && r.ma_y_te.toLowerCase().includes(query)) ||
@@ -3548,34 +3757,31 @@
             }
             
             tr.innerHTML = `
-                <td>${stt++}</td>
-                <td><strong>${r.ma_lk}</strong></td>
-                <td>${r.ma_y_te || '<span style="color:var(--text-secondary); font-style:italic;">Trống</span>'}</td>
-                <td>${r.ho_ten}</td>
-                <td><code>${r.ma_the}</code></td>
-                <td>${formattedDate}</td>
-                <td style="font-weight:600; color:#38bdf8;">${ttStr}</td>
-                <td style="font-weight:600; color:#34d399;">${tbStr}</td>
-                <td>${r.ten_khoa}${r.khoa_thuc_hien && r.khoa_thuc_hien !== r.ten_khoa ? `<div style="font-size:11px; color:#2dd4bf; margin-top:2px;">TH: ${r.khoa_thuc_hien}</div>` : ''}</td>
-                <td>${r.loai_ca}</td>
-                <td><span class="badge" style="background:rgba(239,68,68,0.1); color:#f87171; font-weight:bold;">${r.maloi || ''}</span></td>
-                <td class="wrap-cell" style="max-width:280px;" title="${r.motaloi || ''}">${r.motaloi || ''}${serviceDetailHtml}</td>
-                <td class="wrap-cell" style="max-width:200px; color:var(--text-secondary);" title="${r.root_cause || ''}">${r.root_cause || ''}</td>
-                <td class="wrap-cell" style="max-width:200px; color:var(--success); font-weight:500;" title="${r.resolution || ''}">${r.resolution || ''}</td>
-                <td class="wrap-cell" style="max-width:180px; font-style:italic;">${r.note || '<span style="color:var(--text-secondary);">Chưa ghi chú</span>'}</td>
-                <td>
+                <td class="loi-sticky-1" style="text-align:center;"></td>
+                <td class="loi-sticky-2"><div class="loi-actions-wrap"></div></td>
+                <td class="loi-sticky-3"><strong>${r.ma_lk}</strong></td>
+                <td class="loi-col-stt">${stt++}</td>
+                <td class="loi-col-maloi"><span class="badge" style="background:rgba(239,68,68,0.1); color:#f87171; font-weight:bold;">${r.maloi || ''}</span></td>
+                <td class="loi-col-motaloi wrap-cell" title="${r.motaloi || ''}">${r.motaloi || ''}${serviceDetailHtml}</td>
+                <td class="loi-col-status">
                     ${r.status === 'WAITING_RESEND'
                         ? '<span class="badge badge-waiting">Chờ gửi lại</span>'
                         : '<span class="badge badge-pending">PENDING</span>'}
                 </td>
-                <td>
-                    <button class="btn" style="padding:4px 8px; font-size:12px;" onclick="openAdminModal(${r.id}, '${r.note || ''}')">Sửa / Duyệt</button>
-                    <button class="btn btn-secondary" style="padding:4px 8px; font-size:12px; margin-left:4px;" onclick="showHistoryModal('${r.ma_lk}')">Lịch sử</button>
-                </td>
+                <td class="loi-col-hoten">${r.ho_ten || ''}</td>
+                <td class="loi-col-khoa">${r.ten_khoa || ''}${r.khoa_thuc_hien && r.khoa_thuc_hien !== r.ten_khoa ? `<div style="font-size:11px; color:#2dd4bf; margin-top:2px;">TH: ${r.khoa_thuc_hien}</div>` : ''}</td>
+                <td class="loi-col-cause wrap-cell" style="color:var(--text-secondary);" title="${r.root_cause || ''}">${r.root_cause || ''}</td>
+                <td class="loi-col-resolution wrap-cell" style="color:var(--success); font-weight:500;" title="${r.resolution || ''}">${r.resolution || ''}</td>
+                <td class="loi-col-note wrap-cell" style="font-style:italic;">${r.note || '<span style="color:var(--text-secondary);">Chưa ghi chú</span>'}</td>
+                <td class="loi-col-loaica">${r.loai_ca || ''}</td>
+                <td class="loi-col-ngay">${formattedDate}</td>
+                <td class="loi-col-mayte">${r.ma_y_te || '<span style="color:var(--text-secondary); font-style:italic;">Trống</span>'}</td>
+                <td class="loi-col-mathe"><code>${r.ma_the || ''}</code></td>
+                <td class="loi-col-money" style="font-weight:600; color:#38bdf8;">${ttStr}</td>
+                <td class="loi-col-money" style="font-weight:600; color:#34d399;">${tbStr}</td>
             `;
 
-            const checkTd = document.createElement('td');
-            checkTd.style.textAlign = 'center';
+            const checkTd = tr.querySelector('.loi-sticky-1');
             const checkLabel = document.createElement('label');
             checkLabel.className = 'loi-check-label';
             const checkInput = document.createElement('input');
@@ -3586,8 +3792,27 @@
             checkInput.setAttribute('aria-label', `Chọn ca ${r.ma_lk || ''}`);
             checkInput.addEventListener('change', () => toggleLoiCaseSelection(r.ma_lk, r.loai_ca, checkInput.checked));
             checkLabel.appendChild(checkInput);
-            checkTd.appendChild(checkLabel);
-            tr.prepend(checkTd);
+            if (checkTd) checkTd.appendChild(checkLabel);
+
+            const actionsWrap = tr.querySelector('.loi-actions-wrap');
+            if (actionsWrap) {
+                const editBtn = document.createElement('button');
+                editBtn.type = 'button';
+                editBtn.className = 'btn';
+                editBtn.style.cssText = 'padding:4px 8px; font-size:12px;';
+                editBtn.textContent = 'Sửa / Duyệt';
+                editBtn.addEventListener('click', () => openAdminModal(r.id, r.note || ''));
+
+                const historyBtn = document.createElement('button');
+                historyBtn.type = 'button';
+                historyBtn.className = 'btn btn-secondary';
+                historyBtn.style.cssText = 'padding:4px 8px; font-size:12px;';
+                historyBtn.textContent = 'Lịch sử';
+                historyBtn.addEventListener('click', () => showHistoryModal(r.ma_lk));
+
+                actionsWrap.appendChild(editBtn);
+                actionsWrap.appendChild(historyBtn);
+            }
 
             tbody.appendChild(tr);
         });

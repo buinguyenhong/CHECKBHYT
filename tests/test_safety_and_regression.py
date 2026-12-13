@@ -1163,8 +1163,77 @@ def test_automation_flow_b_c_reliability():
         src = inspect.getsource(mod.ClientRPAGui)
         assert "self.rpa_service.run_flow_b" in src
         assert "self.rpa_service.run_flow_c" in src
+        assert hasattr(mod.ClientRPAGui, "start_flow_bc")
+        assert "self.b_nam" in src
     finally:
         sys.modules.pop(spec.name, None)
+
+    # 6. Xác minh các endpoint & UI cho Năm quyết toán (#b_nam) + Nút chạy gộp B+C
+    import main as web_main
+    assert hasattr(web_main, "upload_bc_and_reconcile_from_tool")
+    main_routes = {getattr(r, "path", "") for r in web_main.app.routes}
+    assert "/api/automation/v2/upload-bc-and-reconcile" in main_routes
+
+    dl_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "portal_downloader", "downloader_server.py"))
+    with open(dl_path, "r", encoding="utf-8") as f:
+        dl_src = f.read()
+    assert "/api/push-bc-to-server" in dl_src
+    assert "handle_push_bc_to_server" in dl_src
+
+    for tpl_rel in (
+        os.path.join("web_app", "templates", "portal_automation.html"),
+        os.path.join("portal_downloader", "templates", "index.html"),
+    ):
+        tpl_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", tpl_rel))
+        with open(tpl_path, "r", encoding="utf-8") as f:
+            tpl_src = f.read()
+        assert 'id="b_nam"' in tpl_src, f"Thiếu ô #b_nam trong {tpl_rel}"
+        assert "startFlowBC" in tpl_src, f"Thiếu hàm startFlowBC trong {tpl_rel}"
+        assert "nam:" in tpl_src, f"Thiếu truyền tham số nam trong {tpl_rel}"
+
+
+def test_his_readonly_and_tab3_loi_ui_filters():
+    """
+    Xác minh:
+    1. his_service đã gỡ bỏ các hàm ghi trực tiếp HIS (run_update_sql, execute_reset),
+       chỉ giữ các hàm đọc và sinh chuỗi SQL chỉ đọc (build_reset_sql, build_combined_reset_sql, build_unlock_sql).
+    2. admin.html Tab 3 (#tab_loi) áp dụng khung cuộn ngang/dọc #loiTableWrapper,
+       border-collapse: separate, 3 cột sticky bên trái (Checkbox, Hành động, Mã liên kết),
+       cột Hành động đứng trước Mô tả lỗi, và bộ lọc #loi_filter_group / #loi_filter_code.
+    """
+    assert not hasattr(his_service, "run_update_sql"), "run_update_sql phải được gỡ bỏ khỏi his_service"
+    assert not hasattr(his_service, "execute_reset"), "execute_reset phải được gỡ bỏ khỏi his_service"
+    assert callable(his_service.build_reset_sql)
+    assert callable(his_service.build_combined_reset_sql)
+    assert callable(his_service.build_benhan_unlock_sql)
+    assert "UPDATE" in his_service.build_reset_sql(["26.0001"], "Ngoại trú")
+    assert "UPDATE" in his_service.build_benhan_unlock_sql(["26.0001"], "UNLOCK")
+
+    admin_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "web_app", "templates", "admin.html"))
+    with open(admin_path, "r", encoding="utf-8") as f:
+        admin_src = f.read()
+
+    for token in (
+        'id="loiTableWrapper"',
+        'tabindex="0"',
+        'role="region"',
+        "border-collapse: separate",
+        "loi-sticky-1",
+        "loi-sticky-2",
+        "loi-sticky-3",
+        'id="loi_filter_group"',
+        'id="loi_filter_code"',
+        "resetLoiFilters",
+        "classifyLoiGroup",
+    ):
+        assert token in admin_src, f"Thiếu thành phần Tab 3 '{token}' trong admin.html"
+
+    thead_start = admin_src.index('<table class="data-table" id="loiTable">')
+    thead_end = admin_src.index("</thead>", thead_start)
+    thead_html = admin_src[thead_start:thead_end]
+    idx_action = thead_html.index("Hành động")
+    idx_mota = thead_html.index("Mô tả lỗi")
+    assert idx_action < idx_mota, "Cột Hành động phải nằm trước cột Mô tả lỗi trong #loiTable"
 
 
 if __name__ == "__main__":
@@ -1200,4 +1269,6 @@ if __name__ == "__main__":
     print("test_loi_reset_sql_readonly_and_combined: PASSED")
     test_automation_flow_b_c_reliability()
     print("test_automation_flow_b_c_reliability: PASSED")
+    test_his_readonly_and_tab3_loi_ui_filters()
+    print("test_his_readonly_and_tab3_loi_ui_filters: PASSED")
     print("ALL SAFETY & REGRESSION CHECKS PASSED!")
