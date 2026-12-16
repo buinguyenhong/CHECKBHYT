@@ -1536,17 +1536,17 @@ async def import_automation_to_system(
 ):
     """
     Tự động nạp file vừa tải (listbh.xlsx hoặc HoSoLoiChiTiet.xlsx) vào CSDL đối soát CHECKBHYT.
-    Khoảng ngày đối soát lấy từ fromDate, toDate hoặc mặc định từ đầu tháng đến hôm nay.
+    Khoảng ngày đối soát lấy từ fromDate, toDate hoặc mặc định từ đầu tháng đến hôm qua (Today - 1 ngày).
     """
     flow = str(data.get("flow", "C")).upper()
-    today = datetime.date.today()
-    first_day_of_month = today.replace(day=1)
+    default_to = datetime.date.today() - datetime.timedelta(days=1)
+    default_from = default_to.replace(day=1)
 
     from_date_raw = str(data.get("fromDate", "") or data.get("from_date", "")).strip()
     to_date_raw = str(data.get("toDate", "") or data.get("to_date", "")).strip()
 
-    clean_from = from_date_raw.replace("-", "").replace("/", "") if from_date_raw else first_day_of_month.strftime("%Y%m%d")
-    clean_to = to_date_raw.replace("-", "").replace("/", "") if to_date_raw else today.strftime("%Y%m%d")
+    clean_from = from_date_raw.replace("-", "").replace("/", "") if from_date_raw else default_from.strftime("%Y%m%d")
+    clean_to = to_date_raw.replace("-", "").replace("/", "") if to_date_raw else default_to.strftime("%Y%m%d")
 
     try:
         add_portal_log(f"Đang kích hoạt đối soát tự động với CSDL HIS cho khoảng ngày {clean_from} - {clean_to}...")
@@ -1593,14 +1593,14 @@ async def upload_and_reconcile_from_tool(
 
     content = await file.read()
 
-    today = datetime.date.today()
-    first_day_of_month = today.replace(day=1)
+    default_to = datetime.date.today() - datetime.timedelta(days=1)
+    default_from = default_to.replace(day=1)
 
     from_raw = (fromDate or from_date or "").strip()
     to_raw = (toDate or to_date or "").strip()
 
-    clean_from = from_raw.replace("-", "").replace("/", "") if from_raw else first_day_of_month.strftime("%Y%m%d")
-    clean_to = to_raw.replace("-", "").replace("/", "") if to_raw else today.strftime("%Y%m%d")
+    clean_from = from_raw.replace("-", "").replace("/", "") if from_raw else default_from.strftime("%Y%m%d")
+    clean_to = to_raw.replace("-", "").replace("/", "") if to_raw else default_to.strftime("%Y%m%d")
 
     def _run_tool_upload_and_reconcile_sync():
         local_db = SessionLocal()
@@ -1659,14 +1659,14 @@ async def upload_bc_and_reconcile_from_tool(
     content_b = await listbh_file.read()
     content_c = await loi_file.read()
 
-    today = datetime.date.today()
-    first_day_of_month = today.replace(day=1)
+    default_to = datetime.date.today() - datetime.timedelta(days=1)
+    default_from = default_to.replace(day=1)
 
     from_raw = (fromDate or from_date or "").strip()
     to_raw = (toDate or to_date or "").strip()
 
-    clean_from = from_raw.replace("-", "").replace("/", "") if from_raw else first_day_of_month.strftime("%Y%m%d")
-    clean_to = to_raw.replace("-", "").replace("/", "") if to_raw else today.strftime("%Y%m%d")
+    clean_from = from_raw.replace("-", "").replace("/", "") if from_raw else default_from.strftime("%Y%m%d")
+    clean_to = to_raw.replace("-", "").replace("/", "") if to_raw else default_to.strftime("%Y%m%d")
 
     dest_loi_path = os.path.join(PA_UPLOAD_DIR, "HoSoLoiChiTiet.xlsx")
 
@@ -3502,9 +3502,10 @@ async def auto_sync_scheduler():
                     if now.hour == target_hr and now.minute == target_min:
                         print(f"[*] [Scheduler] Bat dau dong bo tu dong luc {target_time_str}...")
                         
+                        to_dt = now.date() - datetime.timedelta(days=1)
                         from_dt = now.date() - datetime.timedelta(days=3)
                         from_date = from_dt.strftime("%Y%m%d")
-                        to_date = now.date().strftime("%Y%m%d")
+                        to_date = to_dt.strftime("%Y%m%d")
                         
                         password = decrypt_password(cfg.password) if cfg.password else ""
                         cfg_dict = {
@@ -3523,7 +3524,7 @@ async def auto_sync_scheduler():
                             try:
                                 df_sql = his_service.fetch_his_data(cfg_dict, from_date, to_date, log_callback=lambda msg: his_service.safe_print(f"[*] [Scheduler] {msg}"))
                                 
-                                df_listbh, df_listbh_kpi, _ = _load_listbh_for_sync_range(UPLOAD_DIR, from_dt, now.date())
+                                df_listbh, df_listbh_kpi, _ = _load_listbh_for_sync_range(UPLOAD_DIR, from_dt, to_dt)
                                     
                                 # Scheduler tự động chỉ đối soát SQL HIS với listbh để tìm FAIL.
                                 # File lỗi chi tiết chỉ được dùng khi IT chủ động import/chạy lại.

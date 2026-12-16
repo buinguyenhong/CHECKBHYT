@@ -56,6 +56,61 @@ Nguyên tắc:
 
 ## Nhật ký thay đổi
 
+## 2026-12-16 11:03 - Antigravity (Đặt Mặc Định Khoảng Ngày Đối Soát: Từ Ngày = Đầu Tháng, Đến Ngày = Hôm Qua `Today - 1`)
+
+### Mục tiêu
+- Ưu tiên đặt mặc định **Đến ngày đối soát** là trước 1 ngày so với ngày hiện hành (`Hôm qua = Today - 1 ngày`) và **Từ ngày** là đầu tháng (`ngày 01`) trên cả giao diện IT Admin lẫn công cụ Automation; giữ nguyên ngày tìm kiếm Luồng C trên Cổng BHYT là `Today`.
+
+### Thay đổi
+- `web_app/templates/admin.html`:
+  - Khởi tạo `#sync_from` = đầu tháng của ngày hôm qua (`YYYY-MM-01`) và `#sync_to` = hôm qua (`Today - 1 ngày`) theo giờ local (`_formatLocalDateYmd`).
+- `web_app/templates/portal_automation.html` & `portal_downloader/templates/index.html`:
+  - Thêm `_getDefaultReconcileBounds()`, cập nhật `initDateRanges()`, `setDateRange('month')`, và `syncDateRangeWithMonthYear()` để `#sync_fromDate` mặc định đầu tháng, `#sync_toDate` mặc định `Today - 1 ngày` (khi ở ngày mùng 1: `initDateRanges()` tự lùi sang cả tháng trước cho đến hết ngày hôm qua, còn `syncDateRangeWithMonthYear()` đặt ngày `01` của tháng đang chọn nếu trùng tháng hiện tại).
+- `client_runner/client_agent.py`:
+  - Khởi tạo `default_to = today - timedelta(days=1)`, `default_from = default_to.replace(day=1)`, `b_thang` / `b_nam` theo `default_to`, và đồng bộ trong `load_config()`.
+- `web_app/main.py`:
+  - Cập nhật fallback mặc định trong `/api/automation/v2/import-to-system`, `/api/automation/v2/upload-and-reconcile`, `/api/automation/v2/upload-bc-and-reconcile` (`default_from` = đầu tháng, `default_to` = `today - 1 ngày`), và Scheduler tự đồng bộ nền (`from_dt = today - 3 ngày`, `to_dt = today - 1 ngày`).
+- `tests/test_safety_and_regression.py`: thêm `test_default_reconcile_date_range_yesterday()`.
+- `Project.md`, `INSTALL_WEB.md`, `xml_validation_tool_spec.md`: đồng bộ tài liệu.
+
+### Nghiệp vụ ảnh hưởng
+- Khi mở trang Đối soát BHYT hoặc Công cụ Automation, khoảng ngày đối soát mặc định sẵn là `01/<tháng> -> Hôm qua`, hạn chế quét nhầm các ca vừa ra viện trong ngày chưa kịp xuất XML; ngày tìm kiếm Luồng C trên Cổng BHYT (`Today`) không đổi.
+
+### Kiểm tra
+- `.\.venv\Scripts\python.exe -m py_compile web_app/main.py client_runner/client_agent.py`
+- `.\.venv\Scripts\python.exe tests\test_xml_v2.py`
+- `.\.venv\Scripts\python.exe tests\test_safety_and_regression.py`
+- `.\.venv\Scripts\python.exe tests\test_validation_integration.py`
+
+## 2026-12-16 10:52 - Antigravity (Sửa Lỗi Trùng Mã Tra Cứu, Lọc Thiếu & Khớp 1-1 Nghiệp Vụ Tra Cứu Mã Máy `XML3_CV130`)
+
+### Mục tiêu
+- Xử lý 3 lỗi thực tế trong nghiệp vụ tra cứu Mã máy (`web_app/services/ma_may_lookup_service.py` & `web_app/templates/admin.html`):
+  1. Mã/dòng tra cứu bị trùng hoặc nhân bản khi `LEFT JOIN XML1_CV130` / `NhanVien` hoặc khi `force_refresh=False` dùng lại dòng SQL của bản ghi đã tra trước.
+  2. Lọc thiếu ca lỗi Mã máy do regex chỉ bắt cụm `DVKT`, dính dấu chấm cuối (`01.0281.1510.`), hoặc SQL loại bỏ dòng `MA_MAY` không rỗng với các lỗi sai danh mục/hết hiệu lực/ca vừa cập nhật HIS.
+  3. Ghép nhầm/lặp 1 kết quả cho nhiều dòng hoặc ghép nhầm sang dịch vụ khác qua `by_lk_stt`, và sai thứ tự ngày y lệnh khi sort theo chuỗi `dd/MM/yyyy HH:mm`.
+
+### Thay đổi
+- `web_app/services/ma_may_lookup_service.py`:
+  - Mở rộng `parse_ma_may_error_info()` (biến thể `MA_MAY`/`MÃ MÁY`/`MA MAY`/`MAMAY`/`MÃ THIẾT BỊ`, hỗ trợ `Dịch vụ kỹ thuật`/`Mã dịch vụ`/mã chuẩn `\d{2}\.\d{3,4}\.\d{3,4}` và `.rstrip(".,;:)]")`; mở rộng nhận diện nhóm lỗi có sẵn `MA_MAY`).
+  - Dùng `OUTER APPLY (SELECT TOP 1 ...)` cho `XML1_CV130` và `NhanVien`/`DM_PhongBan` (ưu tiên dòng có `TenPhongBan`), kết hợp `_merge_lookup_row()` để khử trùng kết quả SQL; bật mặc định `include_non_empty_ma_may=True`.
+  - Bổ sung `_xml_datetime_sort_key()` và `_is_empty_ma_may()`.
+  - Siết chặt khớp 1-1 trong `match_lookup_rows_to_records()` và `enrich_ma_may_records()`: giữ chỗ `already_assigned_records` khi `force_refresh=False`; xóa dữ liệu tra cũ khi `force_refresh=True`; cấm fallback `by_lk_stt` khi đã biết `MA_DICH_VU`; tách bạch ưu tiên dòng `MA_MAY` rỗng vs không rỗng theo từng bản ghi.
+- `web_app/templates/admin.html`:
+  - Đồng bộ `classifyLoiGroup()` bổ sung đủ biến thể từ khóa `MÃ MÁY`, `MA MAY`, `MAMAY`, `MÃ THIẾT BỊ`.
+- `tests/test_safety_and_regression.py`:
+  - Bổ sung `test_ma_may_lookup_no_dup_no_miss_and_strict_1to1()`.
+- `Project.md`, `INSTALL_WEB.md`, `xml_validation_tool_spec.md`: đồng bộ tài liệu.
+
+### Nghiệp vụ ảnh hưởng
+- Đảm bảo không bỏ sót ca lỗi Mã máy, không nhân bản kết quả SQL, không lấy 1 dòng tra cứu gán lặp cho nhiều dòng/ca, và đồng bộ bộ lọc nhóm lỗi Tab 3.
+
+### Kiểm tra
+- `.\.venv\Scripts\python.exe -m py_compile web_app/services/ma_may_lookup_service.py web_app/main.py`
+- `.\.venv\Scripts\python.exe tests\test_xml_v2.py`
+- `.\.venv\Scripts\python.exe tests\test_safety_and_regression.py`
+- `.\.venv\Scripts\python.exe tests\test_validation_integration.py`
+
 ## 2026-12-13 14:35 - Antigravity (Gỡ Hàm Ghi HIS Thừa & Cải Tổ Bảng Tab 3 `#tab_loi` + Bộ Lọc Lỗi)
 
 ### Mục tiêu

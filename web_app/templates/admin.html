@@ -2174,10 +2174,18 @@
     let currentConfig = {};
     let selectedRecordId = null;
 
-    // Set today defaults for date inputs
-    const today = new Date().toISOString().split('T')[0];
-    document.getElementById('sync_from').value = today;
-    document.getElementById('sync_to').value = today;
+    // Mặc định Từ ngày = đầu tháng (ngày 01), Đến ngày = hôm qua (Today - 1 ngày) theo giờ local
+    function _formatLocalDateYmd(dt) {
+        const yyyy = dt.getFullYear();
+        const mm = String(dt.getMonth() + 1).padStart(2, '0');
+        const dd = String(dt.getDate()).padStart(2, '0');
+        return `${yyyy}-${mm}-${dd}`;
+    }
+    const _nowLocal = new Date();
+    const _yesterdayLocal = new Date(_nowLocal.getFullYear(), _nowLocal.getMonth(), _nowLocal.getDate() - 1);
+    const _firstDayLocal = new Date(_yesterdayLocal.getFullYear(), _yesterdayLocal.getMonth(), 1);
+    document.getElementById('sync_from').value = _formatLocalDateYmd(_firstDayLocal);
+    document.getElementById('sync_to').value = _formatLocalDateYmd(_yesterdayLocal);
 
     function logToConsole(msg) {
         const consoleEl = document.getElementById('logConsole');
@@ -3442,8 +3450,9 @@
     function classifyLoiGroup(r) {
         const mlUp = String(r?.maloi || '').toUpperCase();
         const mtUp = String(r?.motaloi || '').toUpperCase();
+        const combinedUp = `${mlUp} ${mtUp}`;
 
-        if (mlUp.includes('MA_MAY') || mtUp.includes('MA_MAY') || mtUp.includes('PHẢI CÓ MÃ MÁY ĐI KÈM')) {
+        if (['MA_MAY', 'MÃ MÁY', 'MA MAY', 'MAMAY', 'MÃ THIẾT BỊ'].some(kw => combinedUp.includes(kw))) {
             return 'MA_MAY';
         }
         if (

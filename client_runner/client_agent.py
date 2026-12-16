@@ -222,17 +222,19 @@ class ClientRPAGui:
 
         self.root.configure(bg=self.bg_color)
 
-        # Variables
+        # Variables (Mặc định Từ ngày = đầu tháng, Đến ngày = hôm qua)
+        default_to = datetime.date.today() - datetime.timedelta(days=1)
+        default_from = default_to.replace(day=1)
         self.server_url = tk.StringVar(value="http://127.0.0.1:8000")
-        self.from_date = tk.StringVar(value=datetime.date.today().replace(day=1).strftime("%Y-%m-%d"))
-        self.to_date = tk.StringVar(value=datetime.date.today().strftime("%Y-%m-%d"))
+        self.from_date = tk.StringVar(value=default_from.strftime("%Y-%m-%d"))
+        self.to_date = tk.StringVar(value=default_to.strftime("%Y-%m-%d"))
         self.status_msg = tk.StringVar(value="Sẵn sàng thực thi.")
         self.portal_cskcb = tk.StringVar(value="66232")
         self.portal_user = tk.StringVar(value="066091019320")
         self.portal_pass = tk.StringVar(value="Nguyenhong123@")
         self.portal_url = tk.StringVar(value="https://gdbhyt.baohiemxahoi.gov.vn/")
-        self.b_thang = tk.StringVar(value=str(datetime.date.today().month))
-        self.b_nam = tk.StringVar(value=str(datetime.date.today().year))
+        self.b_thang = tk.StringVar(value=str(default_to.month))
+        self.b_nam = tk.StringVar(value=str(default_to.year))
         self.b_tai_chua_de_nghi = tk.BooleanVar(value=False)
         self.c_from_stt = tk.StringVar(value="1")
         self.c_to_stt = tk.StringVar(value="100")
@@ -324,18 +326,15 @@ class ClientRPAGui:
                 with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                     cfg = json.load(f)
                     self.server_url.set(cfg.get("server_url", "http://127.0.0.1:8000"))
-                    today = datetime.date.today()
-                    cur_ym_prefix = today.strftime("%Y-%m-")
+                    default_to = datetime.date.today() - datetime.timedelta(days=1)
+                    default_from = default_to.replace(day=1)
+                    cur_ym_prefix = default_to.strftime("%Y-%m-")
                     saved_from = str(cfg.get("from_date", "") or "").strip()
-                    saved_to = str(cfg.get("to_date", "") or "").strip()
                     if saved_from.startswith(cur_ym_prefix):
                         self.from_date.set(saved_from)
                     else:
-                        self.from_date.set(today.replace(day=1).strftime("%Y-%m-%d"))
-                    if saved_to.startswith(cur_ym_prefix):
-                        self.to_date.set(saved_to)
-                    else:
-                        self.to_date.set(today.strftime("%Y-%m-%d"))
+                        self.from_date.set(default_from.strftime("%Y-%m-%d"))
+                    self.to_date.set(default_to.strftime("%Y-%m-%d"))
                     self.portal_cskcb.set(cfg.get("portal_cskcb", "66232"))
                     self.portal_user.set(cfg.get("portal_user", "066091019320"))
                     self.portal_pass.set(cfg.get("portal_pass", "Nguyenhong123@"))

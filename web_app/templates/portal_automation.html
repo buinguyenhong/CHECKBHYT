@@ -1038,33 +1038,44 @@
             }
         }
 
-        function initDateRanges() {
+        function _formatLocalYmd(dt) {
+            const yyyy = dt.getFullYear();
+            const mm = String(dt.getMonth() + 1).padStart(2, '0');
+            const dd = String(dt.getDate()).padStart(2, '0');
+            return `${yyyy}-${mm}-${dd}`;
+        }
+
+        function _getDefaultReconcileBounds() {
             const now = new Date();
-            const yyyy = now.getFullYear();
-            const mm = String(now.getMonth() + 1).padStart(2, '0');
-            const dd = String(now.getDate()).padStart(2, '0');
-            const todayStr = `${yyyy}-${mm}-${dd}`;
-            const firstDayStr = `${yyyy}-${mm}-01`;
+            const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+            const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+            const firstOfYesterdayMonth = new Date(yesterday.getFullYear(), yesterday.getMonth(), 1);
+            return {
+                now,
+                todayStr: _formatLocalYmd(today),
+                yesterday,
+                yesterdayStr: _formatLocalYmd(yesterday),
+                firstDayStr: _formatLocalYmd(firstOfYesterdayMonth),
+            };
+        }
+
+        function initDateRanges() {
+            const { yesterday, yesterdayStr, firstDayStr } = _getDefaultReconcileBounds();
 
             const fromInp = document.getElementById('sync_fromDate');
             const toInp = document.getElementById('sync_toDate');
             if (fromInp && !fromInp.value) fromInp.value = firstDayStr;
-            if (toInp && !toInp.value) toInp.value = todayStr;
+            if (toInp && !toInp.value) toInp.value = yesterdayStr;
 
             const bThangInp = document.getElementById('b_thang');
-            if (bThangInp && !bThangInp.value) bThangInp.value = now.getMonth() + 1;
+            if (bThangInp && !bThangInp.value) bThangInp.value = yesterday.getMonth() + 1;
             const bNamInp = document.getElementById('b_nam');
-            if (bNamInp && !bNamInp.value) bNamInp.value = now.getFullYear();
+            if (bNamInp && !bNamInp.value) bNamInp.value = yesterday.getFullYear();
             updateBCSummary();
         }
 
         function setDateRange(type) {
-            const now = new Date();
-            const yyyy = now.getFullYear();
-            const mm = String(now.getMonth() + 1).padStart(2, '0');
-            const dd = String(now.getDate()).padStart(2, '0');
-            const todayStr = `${yyyy}-${mm}-${dd}`;
-            const firstDayStr = `${yyyy}-${mm}-01`;
+            const { todayStr, yesterdayStr, firstDayStr } = _getDefaultReconcileBounds();
 
             const fromInp = document.getElementById('sync_fromDate');
             const toInp = document.getElementById('sync_toDate');
@@ -1073,7 +1084,7 @@
                 toInp.value = todayStr;
             } else {
                 fromInp.value = firstDayStr;
-                toInp.value = todayStr;
+                toInp.value = yesterdayStr;
             }
             updateBCSummary();
         }
@@ -1084,7 +1095,7 @@
             const m = parseInt(bThangInp ? bThangInp.value : '', 10);
             if (isNaN(m) || m < 1 || m > 12) return;
 
-            const now = new Date();
+            const { now, yesterdayStr } = _getDefaultReconcileBounds();
             let yyyy = parseInt(bNamInp ? bNamInp.value : '', 10);
             if (isNaN(yyyy) || yyyy < 2020 || yyyy > 2100) {
                 yyyy = now.getFullYear();
@@ -1095,8 +1106,7 @@
             const fromStr = `${yyyy}-${mm}-01`;
             let toStr;
             if (yyyy === now.getFullYear() && m === (now.getMonth() + 1)) {
-                const dd = String(now.getDate()).padStart(2, '0');
-                toStr = `${yyyy}-${mm}-${dd}`;
+                toStr = now.getDate() > 1 ? yesterdayStr : `${yyyy}-${mm}-01`;
             } else {
                 const lastDay = new Date(yyyy, m, 0).getDate();
                 toStr = `${yyyy}-${mm}-${String(lastDay).padStart(2, '0')}`;

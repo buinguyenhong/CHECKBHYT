@@ -1236,6 +1236,250 @@ def test_his_readonly_and_tab3_loi_ui_filters():
     assert idx_action < idx_mota, "Cột Hành động phải nằm trước cột Mô tả lỗi trong #loiTable"
 
 
+def test_ma_may_lookup_no_dup_no_miss_and_strict_1to1():
+    """
+    Xác thực bản vá tra cứu Mã máy:
+    1. parse_ma_may_error_info làm sạch dấu chấm cuối (01.0281.1510.), hỗ trợ 'Dịch vụ kỹ thuật', 'Mã dịch vụ',
+       và nhận diện is_format_error=True cho lỗi 'chưa có trong danh mục' / 'không hợp lệ'.
+    2. query_ma_may_details_from_his sử dụng OUTER APPLY TOP 1 và _merge_lookup_row để ưu tiên dòng có TenPhongBan, không nhân bản.
+    3. match_lookup_rows_to_records:
+       - Không fallback sang by_lk_stt khi đã biết MA_DICH_VU (tránh ghép nhầm dịch vụ khác).
+       - Sắp xếp đúng thứ tự thời gian qua mốc tháng (28/11/2026 trước 02/12/2026).
+       - Tách bạch ưu tiên MA_MAY rỗng (lỗi thiếu) và MA_MAY không rỗng (lỗi sai danh mục/định dạng).
+       - Đảm bảo 1-1 chặt chẽ: 2 bản ghi cùng (MA_LK, MA_DICH_VU) nhưng chỉ có 1 dòng SQL -> chỉ 1 bản ghi được gán.
+    4. enrich_ma_may_records:
+       - force_refresh=False với 1 dòng đã tra trước + 1 dòng mới cùng (MA_LK, MA_DICH_VU) -> dòng mới nhận dòng SQL #2, không lặp dòng #1.
+       - force_refresh=True xóa sạch dữ liệu sai cũ nếu bản ghi không còn dòng khớp.
+    5. admin.html có đủ từ khóa nhận diện nhóm MA_MAY trong classifyLoiGroup.
+    """
+    import datetime
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from models import Base, Record
+    from services import his_service
+    from services.ma_may_lookup_service import (
+        parse_ma_may_error_info,
+        query_ma_may_details_from_his,
+        match_lookup_rows_to_records,
+        enrich_ma_may_records,
+    )
+
+    # 1. Parsing nâng cấp
+    p_dot = parse_ma_may_error_info("XML3", "Chi tiết thứ 4: Thiếu MÃ MÁY cho DVKT 01.0281.1510.")
+    assert p_dot == {"ma_dich_vu": "01.0281.1510", "stt": 4, "is_format_error": False}
+    p_dvkt = parse_ma_may_error_info("XML3", "Chi tiết thứ 5: Dịch vụ kỹ thuật 20.0080.0135 - MA_MAY chưa có trong danh mục.")
+    assert p_dvkt == {"ma_dich_vu": "20.0080.0135", "stt": 5, "is_format_error": True}
+    p_madv = parse_ma_may_error_info("XML3", "STT 2: Mã dịch vụ 01.0135.0209 có mã thiết bị không hợp lệ")
+    assert p_madv == {"ma_dich_vu": "01.0135.0209", "stt": 2, "is_format_error": True}
+
+    # 2. Query chống nhân bản + ưu tiên dòng có TenPhongBan
+    executed_sqls = []
+
+    class FakeCursor:
+        def __init__(self):
+            self.timeout = 0
+            self._rows = []
+
+        def execute(self, sql, params):
+            executed_sqls.append(sql)
+            self._rows = [
+                (8, "26.060001", "BN TEST", "260001", "01.0281.1510", "Đường máu", "202611281000", "202611281005", "202611281010", "BS A", "", ""),
+                (8, "26.060001", "BN TEST", "260001", "01.0281.1510", "Đường máu", "202611281000", "202611281005", "202611281010", "BS A", "Khoa XN", ""),
+            ]
+
+        def fetchall(self):
+            return list(self._rows)
+
+        def close(self):
+            pass
+
+    class FakeConn:
+        def cursor(self):
+            return FakeCursor()
+
+        def close(self):
+            pass
+
+    orig_get_conn = his_service.get_conn
+    orig_discard_conn = his_service.discard_conn
+    try:
+        his_service.get_conn = lambda cfg: FakeConn()
+        his_service.discard_conn = lambda conn: None
+        rows = query_ma_may_details_from_his(
+            {"server": "dummy", "database": "dummy"},
+            ma_lk_dv_pairs=[("26.060001", "01.0281.1510")],
+        )
+        assert len(executed_sqls) == 1
+        assert "OUTER APPLY" in executed_sqls[0]
+        assert len(rows) == 1
+        assert rows[0]["TenPhongBan"] == "Khoa XN"
+    finally:
+        his_service.get_conn = orig_get_conn
+        his_service.discard_conn = orig_discard_conn
+
+    # 3. Matching: không ghép nhầm dịch vụ qua STT, sort chuẩn qua tháng, tách rỗng vs không rỗng, 1-1 chặt chẽ
+    rec_missing_t11 = Record(
+        id=1, ma_lk="26.060001", ho_ten="BN A", ma_the="DN1", ten_khoa="Khoa Nội",
+        ngay_ra_vien=datetime.date(2026, 12, 2), type_group="LOI", status="PENDING",
+        maloi="XML3", motaloi="Chi tiết thứ 99: DVKT 01.0281.1510 thuộc danh mục PHẢI CÓ MÃ MÁY ĐI KÈM",
+    )
+    rec_fmt_t12 = Record(
+        id=2, ma_lk="26.060001", ho_ten="BN A", ma_the="DN1", ten_khoa="Khoa Nội",
+        ngay_ra_vien=datetime.date(2026, 12, 2), type_group="LOI", status="PENDING",
+        maloi="XML3", motaloi="Chi tiết thứ 77: DVKT 01.0281.1510 MA_MAY chưa có trong danh mục",
+    )
+    rec_extra_unmatched = Record(
+        id=3, ma_lk="26.060001", ho_ten="BN A", ma_the="DN1", ten_khoa="Khoa Nội",
+        ngay_ra_vien=datetime.date(2026, 12, 2), type_group="LOI", status="PENDING",
+        maloi="XML3", motaloi="Chi tiết thứ 105: DVKT 01.0281.1510 thuộc danh mục PHẢI CÓ MÃ MÁY ĐI KÈM",
+    )
+    rec_wrong_stt_other_dv = Record(
+        id=4, ma_lk="26.060001", ho_ten="BN A", ma_the="DN1", ten_khoa="Khoa Nội",
+        ngay_ra_vien=datetime.date(2026, 12, 2), type_group="LOI", status="PENDING",
+        maloi="XML3", motaloi="Chi tiết thứ 5: DVKT 99.9999.9999 thuộc danh mục PHẢI CÓ MÃ MÁY ĐI KÈM",
+    )
+    sql_pool = [
+        {
+            "STT": 5, "MA_LK": "26.060001", "MA_DICH_VU": "01.0281.1510", "TEN_DICH_VU": "Đường máu (T12 sai mã)",
+            "NGAY_YL": "02/12/2026 08:00", "NGAY_TH_YL": "", "NGAY_KQ": "", "NGUOI_THUC_HIEN": "BS 2",
+            "TenPhongBan": "Khoa Cấp cứu", "MA_MAY": "MAY_SAI_01",
+        },
+        {
+            "STT": 1, "MA_LK": "26.060001", "MA_DICH_VU": "01.0281.1510", "TEN_DICH_VU": "Đường máu (T11 rỗng)",
+            "NGAY_YL": "28/11/2026 09:00", "NGAY_TH_YL": "", "NGAY_KQ": "", "NGUOI_THUC_HIEN": "BS 1",
+            "TenPhongBan": "Khoa Nội", "MA_MAY": "",
+        },
+    ]
+    matched = match_lookup_rows_to_records(
+        [rec_missing_t11, rec_fmt_t12, rec_extra_unmatched, rec_wrong_stt_other_dv],
+        sql_pool,
+    )
+    assert len(matched) == 2, f"Chỉ 2 dòng SQL nên chỉ được khớp tối đa 2 record, thực tế: {len(matched)}"
+    assert rec_missing_t11.ngay_yl == "28/11/2026 09:00" and rec_missing_t11.ma_may == ""
+    assert rec_fmt_t12.ngay_yl == "02/12/2026 08:00" and rec_fmt_t12.ma_may == "MAY_SAI_01"
+    assert not rec_extra_unmatched.ten_dich_vu, "Không được dùng lại dòng SQL đã gán cho bản ghi khác"
+    assert not rec_wrong_stt_other_dv.ten_dich_vu, "Không được ghép nhầm dịch vụ 01.0281.1510 qua STT=5 cho 99.9999.9999"
+
+    # 4. enrich_ma_may_records: already_assigned reservation (force_refresh=False) & stale cleanup (force_refresh=True)
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine)
+    SessionMem = sessionmaker(bind=engine)
+    db = SessionMem()
+    try:
+        r_old = Record(
+            ma_lk="26.070001", ho_ten="BN B", ma_the="DN2", ten_khoa="Khoa Ngoại",
+            ngay_ra_vien=datetime.date(2026, 12, 5), ngay_doi_soat=datetime.date(2026, 12, 8),
+            type_group="LOI", status="PENDING", maloi="XML3",
+            motaloi="Chi tiết thứ 1: DVKT 01.0281.1510 thuộc danh mục PHẢI CÓ MÃ MÁY ĐI KÈM",
+            ma_dich_vu="01.0281.1510", ten_dich_vu="Đường máu lần 1",
+            ngay_yl="05/12/2026 08:00", nguoi_thuc_hien="BS Lần 1", khoa_thuc_hien="Khoa XN",
+        )
+        r_new = Record(
+            ma_lk="26.070001", ho_ten="BN B", ma_the="DN2", ten_khoa="Khoa Ngoại",
+            ngay_ra_vien=datetime.date(2026, 12, 5), ngay_doi_soat=datetime.date(2026, 12, 8),
+            type_group="LOI", status="PENDING", maloi="XML3",
+            motaloi="Chi tiết thứ 2: DVKT 01.0281.1510 thuộc danh mục PHẢI CÓ MÃ MÁY ĐI KÈM",
+        )
+        r_stale = Record(
+            ma_lk="26.070099", ho_ten="BN C", ma_the="DN3", ten_khoa="Khoa Sản",
+            ngay_ra_vien=datetime.date(2026, 12, 5), ngay_doi_soat=datetime.date(2026, 12, 8),
+            type_group="LOI", status="PENDING", maloi="XML3",
+            motaloi="Chi tiết thứ 9: DVKT 88.8888.8888 thuộc danh mục PHẢI CÓ MÃ MÁY ĐI KÈM",
+            ten_dich_vu="Dịch vụ nhầm cũ", nguoi_thuc_hien="BS Sai", khoa_thuc_hien="Khoa Sai",
+        )
+        db.add_all([r_old, r_new, r_stale])
+        db.commit()
+
+        class FakeEnrichCursor:
+            def __init__(self):
+                self.timeout = 0
+
+            def execute(self, sql, params):
+                pass
+
+            def fetchall(self):
+                return [
+                    (1, "26.070001", "BN B", "267001", "01.0281.1510", "Đường máu lần 1", "202612050800", "", "", "BS Lần 1", "Khoa XN", ""),
+                    (2, "26.070001", "BN B", "267001", "01.0281.1510", "Đường máu lần 2", "202612051500", "", "", "BS Lần 2", "Khoa Cấp cứu", ""),
+                ]
+
+            def close(self):
+                pass
+
+        class FakeEnrichConn:
+            def cursor(self):
+                return FakeEnrichCursor()
+
+            def close(self):
+                pass
+
+        his_service.get_conn = lambda cfg: FakeEnrichConn()
+        his_service.discard_conn = lambda conn: None
+        try:
+            res_inc = enrich_ma_may_records(db, {"server": "s", "database": "d"}, force_refresh=False)
+            assert res_inc["enriched_count"] == 1
+            assert r_new.ngay_yl == "05/12/2026 15:00" and r_new.khoa_thuc_hien == "Khoa Cấp cứu"
+            assert r_old.ngay_yl == "05/12/2026 08:00" and r_old.khoa_thuc_hien == "Khoa XN"
+
+            # force_refresh=True xóa sạch thông tin sai cũ của r_stale vì SQL không có 88.8888.8888
+            res_full = enrich_ma_may_records(db, {"server": "s", "database": "d"}, force_refresh=True)
+            assert res_full["enriched_count"] == 2
+            assert r_stale.ten_dich_vu == "" and r_stale.khoa_thuc_hien == "" and r_stale.nguoi_thuc_hien == ""
+        finally:
+            his_service.get_conn = orig_get_conn
+            his_service.discard_conn = orig_discard_conn
+    finally:
+        db.close()
+
+    # 5. admin.html classifyLoiGroup có đủ từ khóa MA_MAY
+    admin_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "web_app", "templates", "admin.html"))
+    with open(admin_path, "r", encoding="utf-8") as f:
+        admin_src = f.read()
+    for kw in ("'MÃ MÁY'", "'MA MAY'", "'MÃ THIẾT BỊ'"):
+        assert kw in admin_src, f"Thiếu từ khóa {kw} trong classifyLoiGroup của admin.html"
+
+
+def test_default_reconcile_date_range_yesterday():
+    """
+    Xác minh mặc định khoảng ngày đối soát CSDL HIS trên toàn hệ thống:
+    - Từ ngày = đầu tháng (ngày 01)
+    - Đến ngày = hôm qua (Today - 1 ngày)
+    Kiểm tra đồng bộ trên admin.html, portal_automation.html, portal_downloader/templates/index.html,
+    client_runner/client_agent.py và web_app/main.py.
+    """
+    base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+    admin_path = os.path.join(base_dir, "web_app", "templates", "admin.html")
+    with open(admin_path, "r", encoding="utf-8") as f:
+        admin_src = f.read()
+    assert "_nowLocal.getDate() - 1" in admin_src
+    assert "_firstDayLocal" in admin_src
+    assert "document.getElementById('sync_from').value = _formatLocalDateYmd(_firstDayLocal)" in admin_src
+    assert "document.getElementById('sync_to').value = _formatLocalDateYmd(_yesterdayLocal)" in admin_src
+    assert "new Date().toISOString().split('T')[0]" not in admin_src
+
+    for rel_tpl in (
+        os.path.join("web_app", "templates", "portal_automation.html"),
+        os.path.join("portal_downloader", "templates", "index.html"),
+    ):
+        with open(os.path.join(base_dir, rel_tpl), "r", encoding="utf-8") as f:
+            tpl_src = f.read()
+        assert "_getDefaultReconcileBounds()" in tpl_src, f"Thiếu _getDefaultReconcileBounds trong {rel_tpl}"
+        assert "now.getDate() - 1" in tpl_src, f"Thiếu lùi 1 ngày trong {rel_tpl}"
+        assert "if (toInp && !toInp.value) toInp.value = yesterdayStr;" in tpl_src
+        assert "if (fromInp && !fromInp.value) fromInp.value = firstDayStr;" in tpl_src
+
+    with open(os.path.join(base_dir, "client_runner", "client_agent.py"), "r", encoding="utf-8") as f:
+        agent_src = f.read()
+    assert "default_to = datetime.date.today() - datetime.timedelta(days=1)" in agent_src
+    assert "default_from = default_to.replace(day=1)" in agent_src
+
+    with open(os.path.join(base_dir, "web_app", "main.py"), "r", encoding="utf-8") as f:
+        main_src = f.read()
+    assert main_src.count("default_to = datetime.date.today() - datetime.timedelta(days=1)") >= 3
+    assert "to_dt = now.date() - datetime.timedelta(days=1)" in main_src
+
+
 if __name__ == "__main__":
     test_sql_safety_source_adapter()
     print("test_sql_safety_source_adapter: PASSED")
@@ -1271,4 +1515,8 @@ if __name__ == "__main__":
     print("test_automation_flow_b_c_reliability: PASSED")
     test_his_readonly_and_tab3_loi_ui_filters()
     print("test_his_readonly_and_tab3_loi_ui_filters: PASSED")
+    test_ma_may_lookup_no_dup_no_miss_and_strict_1to1()
+    print("test_ma_may_lookup_no_dup_no_miss_and_strict_1to1: PASSED")
+    test_default_reconcile_date_range_yesterday()
+    print("test_default_reconcile_date_range_yesterday: PASSED")
     print("ALL SAFETY & REGRESSION CHECKS PASSED!")
