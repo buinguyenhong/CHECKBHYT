@@ -1255,7 +1255,7 @@ def test_ma_may_lookup_no_dup_no_miss_and_strict_1to1():
     import datetime
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
-    from models import Base, Record
+    from models import Base, Record, ErrorHistoryArchive
     from services import his_service
     from services.ma_may_lookup_service import (
         parse_ma_may_error_info,
@@ -1264,13 +1264,22 @@ def test_ma_may_lookup_no_dup_no_miss_and_strict_1to1():
         enrich_ma_may_records,
     )
 
-    # 1. Parsing nâng cấp
+    # 1. Parsing nâng cấp & chống bắt nhầm chữ thường làm mã dịch vụ
     p_dot = parse_ma_may_error_info("XML3", "Chi tiết thứ 4: Thiếu MÃ MÁY cho DVKT 01.0281.1510.")
     assert p_dot == {"ma_dich_vu": "01.0281.1510", "stt": 4, "is_format_error": False}
     p_dvkt = parse_ma_may_error_info("XML3", "Chi tiết thứ 5: Dịch vụ kỹ thuật 20.0080.0135 - MA_MAY chưa có trong danh mục.")
     assert p_dvkt == {"ma_dich_vu": "20.0080.0135", "stt": 5, "is_format_error": True}
     p_madv = parse_ma_may_error_info("XML3", "STT 2: Mã dịch vụ 01.0135.0209 có mã thiết bị không hợp lệ")
     assert p_madv == {"ma_dich_vu": "01.0135.0209", "stt": 2, "is_format_error": True}
+    assert parse_ma_may_error_info("XML3", "Chi tiết thứ 3: DVKT phải có mã máy đi kèm") == {
+        "ma_dich_vu": "", "stt": 3, "is_format_error": False
+    }
+    assert parse_ma_may_error_info("XML3", "Chi tiết thứ 5: Mã dịch vụ kỹ thuật yêu cầu MA_MAY") == {
+        "ma_dich_vu": "", "stt": 5, "is_format_error": False
+    }
+    assert parse_ma_may_error_info("XML3", "Chi tiết thứ 2: MA_DICH_VU không có MA_MAY") == {
+        "ma_dich_vu": "", "stt": 2, "is_format_error": False
+    }
 
     # 2. Query chống nhân bản + ưu tiên dòng có TenPhongBan
     executed_sqls = []
@@ -1317,24 +1326,38 @@ def test_ma_may_lookup_no_dup_no_miss_and_strict_1to1():
         his_service.get_conn = orig_get_conn
         his_service.discard_conn = orig_discard_conn
 
-    # 3. Matching: không ghép nhầm dịch vụ qua STT, sort chuẩn qua tháng, tách rỗng vs không rỗng, 1-1 chặt chẽ
+    # 3. Matching chặt chẽ:
+    # - Không có STT nhưng có MA_DICH_VU -> ghép chuẩn theo thời gian qua mốc tháng, tách rỗng vs không rỗng, 1-1
+    # - Có STT nhưng lệch STT trên SQL -> KHÔNG ghép gần đúng
+    # - Không có cả MA_DICH_VU lẫn STT -> KHÔNG ghép bừa theo MA_LK
+    # - Không ghép nhầm dịch vụ khác qua STT=5
     rec_missing_t11 = Record(
         id=1, ma_lk="26.060001", ho_ten="BN A", ma_the="DN1", ten_khoa="Khoa Nội",
         ngay_ra_vien=datetime.date(2026, 12, 2), type_group="LOI", status="PENDING",
-        maloi="XML3", motaloi="Chi tiết thứ 99: DVKT 01.0281.1510 thuộc danh mục PHẢI CÓ MÃ MÁY ĐI KÈM",
+        maloi="XML3", motaloi="DVKT 01.0281.1510 thuộc danh mục PHẢI CÓ MÃ MÁY ĐI KÈM",
     )
     rec_fmt_t12 = Record(
         id=2, ma_lk="26.060001", ho_ten="BN A", ma_the="DN1", ten_khoa="Khoa Nội",
         ngay_ra_vien=datetime.date(2026, 12, 2), type_group="LOI", status="PENDING",
-        maloi="XML3", motaloi="Chi tiết thứ 77: DVKT 01.0281.1510 MA_MAY chưa có trong danh mục",
+        maloi="XML3", motaloi="DVKT 01.0281.1510 MA_MAY chưa có trong danh mục",
     )
     rec_extra_unmatched = Record(
         id=3, ma_lk="26.060001", ho_ten="BN A", ma_the="DN1", ten_khoa="Khoa Nội",
         ngay_ra_vien=datetime.date(2026, 12, 2), type_group="LOI", status="PENDING",
-        maloi="XML3", motaloi="Chi tiết thứ 105: DVKT 01.0281.1510 thuộc danh mục PHẢI CÓ MÃ MÁY ĐI KÈM",
+        maloi="XML3", motaloi="DVKT 01.0281.1510 thuộc danh mục PHẢI CÓ MÃ MÁY ĐI KÈM",
+    )
+    rec_stt_mismatch = Record(
+        id=4, ma_lk="26.060001", ho_ten="BN A", ma_the="DN1", ten_khoa="Khoa Nội",
+        ngay_ra_vien=datetime.date(2026, 12, 2), type_group="LOI", status="PENDING",
+        maloi="XML3", motaloi="Chi tiết thứ 99: DVKT 01.0281.1510 thuộc danh mục PHẢI CÓ MÃ MÁY ĐI KÈM",
+    )
+    rec_no_dv_no_stt = Record(
+        id=5, ma_lk="26.060001", ho_ten="BN A", ma_the="DN1", ten_khoa="Khoa Nội",
+        ngay_ra_vien=datetime.date(2026, 12, 2), type_group="LOI", status="PENDING",
+        maloi="XML3", motaloi="MA_MAY không được để trống",
     )
     rec_wrong_stt_other_dv = Record(
-        id=4, ma_lk="26.060001", ho_ten="BN A", ma_the="DN1", ten_khoa="Khoa Nội",
+        id=6, ma_lk="26.060001", ho_ten="BN A", ma_the="DN1", ten_khoa="Khoa Nội",
         ngay_ra_vien=datetime.date(2026, 12, 2), type_group="LOI", status="PENDING",
         maloi="XML3", motaloi="Chi tiết thứ 5: DVKT 99.9999.9999 thuộc danh mục PHẢI CÓ MÃ MÁY ĐI KÈM",
     )
@@ -1351,16 +1374,18 @@ def test_ma_may_lookup_no_dup_no_miss_and_strict_1to1():
         },
     ]
     matched = match_lookup_rows_to_records(
-        [rec_missing_t11, rec_fmt_t12, rec_extra_unmatched, rec_wrong_stt_other_dv],
+        [rec_stt_mismatch, rec_no_dv_no_stt, rec_missing_t11, rec_fmt_t12, rec_extra_unmatched, rec_wrong_stt_other_dv],
         sql_pool,
     )
-    assert len(matched) == 2, f"Chỉ 2 dòng SQL nên chỉ được khớp tối đa 2 record, thực tế: {len(matched)}"
+    assert len(matched) == 2, f"Chỉ 2 bản ghi không STT hợp lệ được khớp, thực tế: {len(matched)}"
     assert rec_missing_t11.ngay_yl == "28/11/2026 09:00" and rec_missing_t11.ma_may == ""
     assert rec_fmt_t12.ngay_yl == "02/12/2026 08:00" and rec_fmt_t12.ma_may == "MAY_SAI_01"
     assert not rec_extra_unmatched.ten_dich_vu, "Không được dùng lại dòng SQL đã gán cho bản ghi khác"
+    assert not rec_stt_mismatch.ten_dich_vu, "Không được ghép gần đúng khi đã có STT nhưng lệch STT trên SQL"
+    assert not rec_no_dv_no_stt.ten_dich_vu, "Không được ghép bừa theo MA_LK khi thiếu cả MA_DICH_VU và STT"
     assert not rec_wrong_stt_other_dv.ten_dich_vu, "Không được ghép nhầm dịch vụ 01.0281.1510 qua STT=5 cho 99.9999.9999"
 
-    # 4. enrich_ma_may_records: already_assigned reservation (force_refresh=False) & stale cleanup (force_refresh=True)
+    # 4. enrich_ma_may_records: already_assigned reservation (force_refresh=False) & stale cleanup kể cả Archive (force_refresh=True)
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     SessionMem = sessionmaker(bind=engine)
@@ -1388,6 +1413,16 @@ def test_ma_may_lookup_no_dup_no_miss_and_strict_1to1():
             ten_dich_vu="Dịch vụ nhầm cũ", nguoi_thuc_hien="BS Sai", khoa_thuc_hien="Khoa Sai",
         )
         db.add_all([r_old, r_new, r_stale])
+        db.commit()
+        arch_stale = ErrorHistoryArchive(
+            record_id=r_stale.id, ma_lk=r_stale.ma_lk, ho_ten=r_stale.ho_ten, ma_the=r_stale.ma_the,
+            ten_khoa=r_stale.ten_khoa, ngay_ra_vien=r_stale.ngay_ra_vien,
+            maloi="XML3", motaloi=r_stale.motaloi,
+            ma_dich_vu="88.8888.8888", ten_dich_vu="Dịch vụ nhầm cũ",
+            nguoi_thuc_hien="BS Sai", khoa_thuc_hien="Khoa Sai",
+            ngay_doi_soat=r_stale.ngay_doi_soat, thang_doi_soat="2026-12", status="PENDING",
+        )
+        db.add(arch_stale)
         db.commit()
 
         class FakeEnrichCursor:
@@ -1421,10 +1456,12 @@ def test_ma_may_lookup_no_dup_no_miss_and_strict_1to1():
             assert r_new.ngay_yl == "05/12/2026 15:00" and r_new.khoa_thuc_hien == "Khoa Cấp cứu"
             assert r_old.ngay_yl == "05/12/2026 08:00" and r_old.khoa_thuc_hien == "Khoa XN"
 
-            # force_refresh=True xóa sạch thông tin sai cũ của r_stale vì SQL không có 88.8888.8888
+            # force_refresh=True xóa sạch thông tin sai cũ của cả r_stale lẫn ErrorHistoryArchive vì SQL không có 88.8888.8888
             res_full = enrich_ma_may_records(db, {"server": "s", "database": "d"}, force_refresh=True)
             assert res_full["enriched_count"] == 2
             assert r_stale.ten_dich_vu == "" and r_stale.khoa_thuc_hien == "" and r_stale.nguoi_thuc_hien == ""
+            db.refresh(arch_stale)
+            assert arch_stale.ten_dich_vu == "" and arch_stale.khoa_thuc_hien == "" and arch_stale.nguoi_thuc_hien == ""
         finally:
             his_service.get_conn = orig_get_conn
             his_service.discard_conn = orig_discard_conn

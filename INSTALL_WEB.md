@@ -77,7 +77,7 @@ Khoi dong may chu uvicorn...
     *   Đăng nhập bằng tài khoản Quản trị mặc định: `admin` / `adminBHYT2026`.
 2.  **Cấu hình kết nối SQL Server HIS**:
     *   Vào **Tab 1: Đồng bộ & Đối soát** (mặc định sẵn khoảng ngày **`Từ ngày` = ngày 01 đầu tháng**, **`Đến ngày` = hôm qua `Today - 1 ngày`** tương tự Công cụ Automation).
-    *   Nhập đầy đủ thông tin kết nối SQL Server (IP, Database, Driver, Tài khoản sa — đồng thời phục vụ truy vấn Read-Only `XML3_CV130` cho tính năng tự động tra cứu `MA_MAY` khớp 1-1 chống trùng/chống lọc thiếu, hỗ trợ cả khóa `_CC` và `/CC`).
+    *   Nhập đầy đủ thông tin kết nối SQL Server (IP, Database, Driver, Tài khoản sa — đồng thời phục vụ truy vấn Read-Only `XML3_CV130` cho tính năng tự động tra cứu `MA_MAY` khớp chính xác 1-1 không ghép lệch STT/không ghép bừa khi thiếu mã, xóa sạch thông tin cũ trong lịch sử khi `Tra cứu Mã máy SQL`, hỗ trợ cả khóa `_CC` và `/CC`).
     *   Bấm **"Lưu cấu hình"**, sau đó bấm **"Test kết nối SQL Server"** để xác nhận thông suốt.
     *   Tại **Tab 3 (Danh sách dữ liệu lỗi)**, bảng hiển thị hỗ trợ cuộn ngang/dọc mượt với 3 cột thao tác cố định bên trái (**Checkbox**, **Hành động** `Sửa / Duyệt` & `Lịch sử`, **Mã liên kết**) cùng bộ lọc theo **Khoa ĐTrị**, **Khoa TH**, **Nhóm lỗi** (`MA_MAY`, `VI_TINH`, `Lỗi thầu thuốc`, `Lỗi chung`), **Mã lỗi** và tìm nhanh; IT có thể tích chọn các ca đã xử lý xong (hoặc Check All theo bộ lọc) và bấm **"Lấy Script Reset ca lỗi"** (`POST /api/records/admin/loi/reset-sql`) để sinh script SQL reset cờ xuất XML copy chạy trên SSMS mà không làm thay đổi dữ liệu đang lưu trên hệ thống (dịch vụ `his_service.py` chạy hoàn toàn ở chế độ chỉ đọc).
 3.  **Tạo tài khoản cho các Khoa Lâm Sàng**:

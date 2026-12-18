@@ -56,6 +56,34 @@ Nguyên tắc:
 
 ## Nhật ký thay đổi
 
+## 2026-12-18 14:25 - Antigravity (Siết Chặt Khớp Chính Xác Nghiệp Vụ Rà Soát Mã Máy & Đồng Bộ Archive)
+
+### Mục tiêu
+- Xử lý triệt để các lỗ hổng phát hiện khi rà soát lại nghiệp vụ tra cứu Mã máy (`XML3_CV130`):
+  1. Hàm trích xuất mã DVKT bắt nhầm chữ thường đứng sau từ khóa (vd `"DVKT phải..."` $\rightarrow$ `"ph"`, `"Mã dịch vụ kỹ thuật..."` $\rightarrow$ `"k"`, `"MA_DICH_VU không..."` $\rightarrow$ `"kh"`).
+  2. Nhánh fallback ghép gần đúng theo thời gian khi lệch STT trên SQL, và nhánh ghép bừa theo `MA_LK` khi thiếu cả `MA_DICH_VU` lẫn `STT` (đã chốt **bỏ hẳn** ghép lệch STT và ghép không có STT lẫn mã DVKT).
+  3. Khi bấm *"Tra cứu Mã máy SQL"* (`force_refresh=True`), `ErrorHistoryArchive` chưa xóa thông tin dịch vụ sai cũ nếu bản ghi không còn khớp được sau khi dọn trắng `Record`.
+
+### Thay đổi
+- `web_app/services/ma_may_lookup_service.py`:
+  - Thêm `_is_valid_dv_code()` bắt buộc mã DVKT phải chứa chữ số và dấu phân tách (vd `01.0281.1510`) để không bắt nhầm chữ thường (`ph`, `k`, `kh`) làm mã DVKT trong `parse_ma_may_error_info()`.
+  - Siết Pass 2 trong `match_lookup_rows_to_records()`: chỉ ghép theo thứ tự thời gian `(MA_LK, MA_DICH_VU)` khi bản ghi **không có STT nhưng có `MA_DICH_VU`**; bỏ hẳn ghép gần đúng khi đã có STT nhưng lệch STT trên SQL và bỏ hẳn ghép bừa theo `MA_LK` khi thiếu cả `MA_DICH_VU` lẫn `STT`.
+  - Trong `enrich_ma_may_records()`: theo dõi `cleared_records` khi `force_refresh=True` và gọi `compare_service.sync_archive_error(..., overwrite_service_details=force_refresh)` cho cả bản ghi được khớp lẫn bản ghi chỉ bị xóa sạch dữ liệu sai cũ.
+- `web_app/services/compare_service.py`:
+  - Bổ sung tham số `overwrite_service_details: bool = False` trong `sync_archive_error()` để ghi đè/xóa sạch các trường chi tiết dịch vụ cũ trong `ErrorHistoryArchive` khi `force_refresh=True`, đồng thời thay thế `func.lower()` (không xử lý chữ hoa tiếng Việt có dấu trên SQLite) bằng so khớp `clean_error_desc(...).lower()` trong Python để tránh tạo bản ghi archive trùng.
+- `tests/test_safety_and_regression.py`:
+  - Cập nhật `test_ma_may_lookup_no_dup_no_miss_and_strict_1to1()` kiểm chứng từ chối chữ thường (`ph`, `k`, `kh`), bỏ ghép lệch STT, bỏ ghép thiếu cả `MA_DICH_VU` & `STT`, và xác minh xóa trắng trên `ErrorHistoryArchive` khi `force_refresh=True`.
+- `Project.md`, `INSTALL_WEB.md`, `xml_validation_tool_spec.md`: đồng bộ tài liệu.
+
+### Nghiệp vụ ảnh hưởng
+- Bản ghi có `Chi tiết thứ N` nhưng lệch STT so với `XML3_CV130` hoặc không có cả `MA_DICH_VU` lẫn `STT` sẽ giữ trống thông tin dịch vụ để IT kiểm tra tay thay vì gán nhầm dịch vụ khác; dữ liệu lịch sử `ErrorHistoryArchive` luôn khớp với `Record` sau `force_refresh`.
+
+### Kiểm tra
+- `.\.venv\Scripts\python.exe -m py_compile web_app/services/ma_may_lookup_service.py web_app/services/compare_service.py web_app/main.py`
+- `.\.venv\Scripts\python.exe tests\test_xml_v2.py`
+- `.\.venv\Scripts\python.exe tests\test_safety_and_regression.py`
+- `.\.venv\Scripts\python.exe tests\test_validation_integration.py`
+
 ## 2026-12-16 11:03 - Antigravity (Đặt Mặc Định Khoảng Ngày Đối Soát: Từ Ngày = Đầu Tháng, Đến Ngày = Hôm Qua `Today - 1`)
 
 ### Mục tiêu

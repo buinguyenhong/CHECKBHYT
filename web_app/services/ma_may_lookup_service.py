@@ -32,6 +32,14 @@ MA_MAY_NON_EMPTY_ERROR_MARKERS = (
 )
 
 
+def _is_valid_dv_code(token: str) -> bool:
+    """Mã DVKT hợp lệ phải có chữ số và dấu phân tách (vd 01.0281.1510), loại bỏ chữ thường bị bắt nhầm ('ph', 'kh', 'k')."""
+    tok = str(token or "").strip()
+    if not tok or not any(c.isdigit() for c in tok):
+        return False
+    return re.fullmatch(r"[0-9A-Za-z]+(?:[._-][0-9A-Za-z]+)+", tok) is not None
+
+
 def _is_empty_ma_may(val: Any) -> bool:
     s = str(val or "").strip().lower()
     return s in ("", "0", "-", "null", "none", "nan")
@@ -120,16 +128,20 @@ def parse_ma_may_error_info(maloi: str, motaloi: str) -> Optional[Dict[str, Any]
     if not any(kw in combined_upper for kw in MA_MAY_ERROR_KEYWORDS):
         return None
 
-    m_dv = re.search(r"DVKT\s+([0-9A-Za-z._-]+)\s+thuộc", mota_str, re.IGNORECASE)
-    if not m_dv:
-        m_dv = re.search(
-            r"(?:DVKT|Dịch\s*vụ\s*kỹ\s*thuật|Mã\s*dịch\s*vụ|MA_DICH_VU)\s*[:=\-]?\s*[\[\(]?([0-9A-Za-z._-]+)[\]\)]?",
-            mota_str,
-            re.IGNORECASE,
-        )
-    if not m_dv:
-        m_dv = re.search(r"\b(\d{2}\.\d{3,4}\.\d{3,4}(?:\.[0-9A-Za-z]+)?)\b", mota_str)
-    ma_dich_vu = m_dv.group(1).strip().rstrip(".,;:)]") if m_dv else ""
+    ma_dich_vu = ""
+    dv_patterns = (
+        r"DVKT\s+([0-9A-Za-z._-]+)\s+thuộc",
+        r"(?:DVKT|Dịch\s*vụ\s*kỹ\s*thuật|Mã\s*dịch\s*vụ|MA_DICH_VU)\s*[:=\-]?\s*[\[\(]?([0-9A-Za-z._-]+)[\]\)]?",
+        r"\b(\d{2}\.\d{3,4}\.\d{3,4}(?:\.[0-9A-Za-z]+)?)\b",
+    )
+    for pat in dv_patterns:
+        for m_dv in re.finditer(pat, mota_str, re.IGNORECASE):
+            cand = m_dv.group(1).strip().rstrip(".,;:)]-_")
+            if _is_valid_dv_code(cand):
+                ma_dich_vu = cand
+                break
+        if ma_dich_vu:
+            break
 
     m_stt = re.search(r"Chi\s*tiết\s*thứ\s*(\d+)", mota_str, re.IGNORECASE)
     if not m_stt:
@@ -679,20 +691,13 @@ def match_lookup_rows_to_records(
             matched_rec_indices.add(idx_rec)
             _assign_match(rec, dv, picked_idx)
 
-    # Pass 2 (Tầng 2): Fallback theo thứ tự thời gian (MA_LK, MA_DICH_VU) cho các bản ghi chưa khớp ở Pass 1
+    # Pass 2 (Tầng 2): Chỉ áp dụng cho bản ghi KHÔNG có STT nhưng có MA_DICH_VU -> khớp theo thứ tự thời gian (COUNTIFS).
+    # - Bản ghi có STT nhưng không khớp đúng STT: bỏ qua (không ghép gần đúng) để IT kiểm tra tay.
+    # - Bản ghi không có cả STT lẫn MA_DICH_VU: bỏ qua (không ghép bừa theo MA_LK).
     for idx_rec, (rec, lk, dv, stt, is_fmt_err) in enumerate(parsed_recs):
-        if idx_rec in matched_rec_indices:
+        if idx_rec in matched_rec_indices or stt is not None or not dv:
             continue
-        picked_idx = None
-        if dv:
-            # Khi đã biết MA_DICH_VU: tuyệt đối KHÔNG fallback sang by_lk_stt để tránh ghép nhầm dịch vụ khác
-            picked_idx = _pick_unused(by_lk_dv.get((lk, dv), []), is_fmt_err)
-        else:
-            picked_idx = _pick_unused(
-                by_lk.get(lk, []),
-                is_fmt_err,
-                allow_opposite_ma_may_fallback=False,
-            )
+        picked_idx = _pick_unused(by_lk_dv.get((lk, dv), []), is_fmt_err)
         if picked_idx is not None:
             matched_rec_indices.add(idx_rec)
             _assign_match(rec, dv, picked_idx)
@@ -772,8 +777,10 @@ def enrich_ma_may_records(
             db.commit()
         return {"target_count": len(target_records), "enriched_count": 0, "lookup_rows": 0}
 
+    cleared_records: List[Record] = []
     if force_refresh:
         for rec in target_records:
+            had_value = False
             for fld in (
                 "ten_dich_vu",
                 "ngay_yl",
@@ -786,6 +793,9 @@ def enrich_ma_may_records(
                 if getattr(rec, fld, ""):
                     setattr(rec, fld, "")
                     dirty_db_state = True
+                    had_value = True
+            if had_value:
+                cleared_records.append(rec)
 
     lookup_rows = query_ma_may_details_from_his(
         cfg_dict,
@@ -800,12 +810,15 @@ def enrich_ma_may_records(
         already_assigned_records=already_assigned_records if not force_refresh else None,
     )
 
-    for rec in updated_records:
+    updated_ids = {id(r) for r in updated_records}
+    archive_sync_records = list(updated_records) + [r for r in cleared_records if id(r) not in updated_ids]
+    for rec in archive_sync_records:
         compare_service.sync_archive_error(
             db,
             rec,
             resolved=(rec.status == "RESOLVED"),
             resolved_by="system",
+            overwrite_service_details=force_refresh,
         )
 
     if updated_records or dirty_db_state:

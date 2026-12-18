@@ -8,7 +8,14 @@ from models import Record, RecordLog, ErrorHistoryArchive
 from services.his_service import chuan_hoa_ma_lk
 from services.excel_service import build_trusted_numeric_ma_lk_map, resolve_ma_lk_against_trusted_set
 
-def sync_archive_error(db: Session, rec: Record, resolved: bool = False, resolved_by: str = "system", note: str = ""):
+def sync_archive_error(
+    db: Session,
+    rec: Record,
+    resolved: bool = False,
+    resolved_by: str = "system",
+    note: str = "",
+    overwrite_service_details: bool = False,
+):
     """Đồng bộ hoặc ghi mới bản ghi lỗi vào bảng lưu trữ vĩnh viễn error_history_archive."""
     if not rec or not rec.ma_lk:
         return
@@ -18,13 +25,22 @@ def sync_archive_error(db: Session, rec: Record, resolved: bool = False, resolve
         return
 
     rec_motaloi = clean_error_desc(str(rec.motaloi or ""))
+    rec_motaloi_low = rec_motaloi.lower()
     thang_str = rec.ngay_doi_soat.strftime('%Y-%m') if rec.ngay_doi_soat else datetime.date.today().strftime('%Y-%m')
-    
-    arch = db.query(ErrorHistoryArchive).filter(
+
+    # Tránh func.lower() của SQLite không chuyển chữ hoa có dấu tiếng Việt -> so khớp chính xác trong Python
+    candidates = db.query(ErrorHistoryArchive).filter(
         ErrorHistoryArchive.ma_lk == rec.ma_lk,
         ErrorHistoryArchive.maloi == rec_maloi,
-        func.lower(ErrorHistoryArchive.motaloi) == rec_motaloi.lower()
-    ).first()
+    ).all()
+    arch = next(
+        (c for c in candidates if clean_error_desc(str(c.motaloi or "")).lower() == rec_motaloi_low),
+        None,
+    )
+    if arch is None and getattr(rec, "id", None) is not None:
+        by_rid = db.query(ErrorHistoryArchive).filter(ErrorHistoryArchive.record_id == rec.id).first()
+        if by_rid and clean_error_desc(str(by_rid.motaloi or "")).lower() == rec_motaloi_low:
+            arch = by_rid
 
     target_status = "RESOLVED" if (resolved or rec.status == "RESOLVED") else rec.status
 
@@ -36,14 +52,25 @@ def sync_archive_error(db: Session, rec: Record, resolved: bool = False, resolve
         arch.loai_ca = rec.loai_ca or arch.loai_ca
         arch.ma_y_te = rec.ma_y_te or arch.ma_y_te
         arch.ngay_ra_vien = rec.ngay_ra_vien or arch.ngay_ra_vien
-        arch.ma_dich_vu = getattr(rec, "ma_dich_vu", "") or arch.ma_dich_vu
-        arch.ten_dich_vu = getattr(rec, "ten_dich_vu", "") or arch.ten_dich_vu
-        arch.ngay_yl = getattr(rec, "ngay_yl", "") or arch.ngay_yl
-        arch.ngay_th_yl = getattr(rec, "ngay_th_yl", "") or arch.ngay_th_yl
-        arch.ngay_kq = getattr(rec, "ngay_kq", "") or arch.ngay_kq
-        arch.nguoi_thuc_hien = getattr(rec, "nguoi_thuc_hien", "") or arch.nguoi_thuc_hien
-        arch.khoa_thuc_hien = getattr(rec, "khoa_thuc_hien", "") or arch.khoa_thuc_hien
-        arch.ma_may = getattr(rec, "ma_may", "") or arch.ma_may
+        if overwrite_service_details:
+            if getattr(rec, "ma_dich_vu", ""):
+                arch.ma_dich_vu = getattr(rec, "ma_dich_vu", "")
+            arch.ten_dich_vu = getattr(rec, "ten_dich_vu", "") or ""
+            arch.ngay_yl = getattr(rec, "ngay_yl", "") or ""
+            arch.ngay_th_yl = getattr(rec, "ngay_th_yl", "") or ""
+            arch.ngay_kq = getattr(rec, "ngay_kq", "") or ""
+            arch.nguoi_thuc_hien = getattr(rec, "nguoi_thuc_hien", "") or ""
+            arch.khoa_thuc_hien = getattr(rec, "khoa_thuc_hien", "") or ""
+            arch.ma_may = getattr(rec, "ma_may", "") or ""
+        else:
+            arch.ma_dich_vu = getattr(rec, "ma_dich_vu", "") or arch.ma_dich_vu
+            arch.ten_dich_vu = getattr(rec, "ten_dich_vu", "") or arch.ten_dich_vu
+            arch.ngay_yl = getattr(rec, "ngay_yl", "") or arch.ngay_yl
+            arch.ngay_th_yl = getattr(rec, "ngay_th_yl", "") or arch.ngay_th_yl
+            arch.ngay_kq = getattr(rec, "ngay_kq", "") or arch.ngay_kq
+            arch.nguoi_thuc_hien = getattr(rec, "nguoi_thuc_hien", "") or arch.nguoi_thuc_hien
+            arch.khoa_thuc_hien = getattr(rec, "khoa_thuc_hien", "") or arch.khoa_thuc_hien
+            arch.ma_may = getattr(rec, "ma_may", "") or arch.ma_may
         if rec.tong_tien is not None and rec.tong_tien > 0:
             arch.tong_tien = rec.tong_tien
         if rec.tien_bhyt is not None and rec.tien_bhyt > 0:
