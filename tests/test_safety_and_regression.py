@@ -1517,6 +1517,95 @@ def test_default_reconcile_date_range_yesterday():
     assert "to_dt = now.date() - datetime.timedelta(days=1)" in main_src
 
 
+def test_launcher_autostart_xml_and_pythonw_safety():
+    """
+    Xác thực bản vá tự khởi động CheckBHYT Launcher:
+    1. build_autostart_task_xml() sinh XML Task Scheduler hợp lệ cho cả 2 chế độ ('boot' & 'logon'),
+       escape ký tự đặc biệt trong đường dẫn, đặt ExecutionTimeLimit=PT0S, DisallowStartIfOnBatteries=false,
+       StopIfGoingOnBatteries=false, WorkingDirectory, BootTrigger/LogonTrigger và RestartOnFailure.
+    2. web_app/run.py đảm bảo sys.stdout/sys.stderr không bị None khi chạy bằng pythonw.exe
+       và khởi tạo uvicorn.logging.DefaultFormatter thành công (không lỗi NoneType.isatty).
+    """
+    import importlib.util
+    import subprocess
+    import tempfile
+    import xml.etree.ElementTree as ET
+
+    base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    launcher_path = os.path.join(base_dir, "LaunchWebBHYT.py")
+    spec = importlib.util.spec_from_file_location("launch_web_bhyt_mod", launcher_path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(spec.name, None)
+
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+
+    xml_boot = mod.build_autostart_task_xml(
+        python_exe=r"D:\App & Data\CheckBHYT\.venv\Scripts\pythonw.exe",
+        run_script_path=r"D:\App & Data\CheckBHYT\web_app\run.py",
+        folder=r"D:\App & Data\CheckBHYT",
+        port=8000,
+        mode="boot",
+    )
+    root_boot = ET.fromstring(xml_boot)
+    assert root_boot.find(".//t:BootTrigger/t:Delay", ns).text == "PT15S"
+    assert root_boot.find(".//t:Principal/t:UserId", ns).text == "S-1-5-18"
+    assert root_boot.find(".//t:ExecutionTimeLimit", ns).text == "PT0S"
+    assert root_boot.find(".//t:DisallowStartIfOnBatteries", ns).text == "false"
+    assert root_boot.find(".//t:StopIfGoingOnBatteries", ns).text == "false"
+    assert root_boot.find(".//t:RestartOnFailure/t:Count", ns).text == "3"
+    assert root_boot.find(".//t:WorkingDirectory", ns).text == r"D:\App & Data\CheckBHYT"
+    assert "&amp;" in xml_boot
+
+    xml_logon = mod.build_autostart_task_xml(
+        python_exe=r"C:\CheckBHYT\.venv\Scripts\pythonw.exe",
+        run_script_path=r"C:\CheckBHYT\web_app\run.py",
+        folder=r"C:\CheckBHYT",
+        port=8080,
+        mode="logon",
+        user_id=r"HOST\Admin",
+    )
+    root_logon = ET.fromstring(xml_logon)
+    assert root_logon.find(".//t:LogonTrigger/t:UserId", ns).text == r"HOST\Admin"
+    assert root_logon.find(".//t:Principal/t:LogonType", ns).text == "InteractiveToken"
+
+    # Kiểm chứng thực tế với pythonw.exe (nếu có trong môi trường ảo/Python Windows)
+    py_dir = os.path.dirname(sys.executable)
+    pythonw_exe = os.path.join(py_dir, "pythonw.exe")
+    if os.path.exists(pythonw_exe):
+        run_py_path = os.path.join(base_dir, "web_app", "run.py")
+        with tempfile.TemporaryDirectory() as tmpd:
+            probe_py = os.path.join(tmpd, "probe_pythonw.py")
+            server_log = os.path.join(tmpd, "web_app_server.log")
+            result_txt = os.path.join(tmpd, "result.txt")
+            with open(probe_py, "w", encoding="utf-8") as f:
+                f.write(
+                    "import importlib.util, sys, traceback\n"
+                    f"log_path = {server_log!r}\n"
+                    f"res_path = {result_txt!r}\n"
+                    f"run_path = {run_py_path!r}\n"
+                    "try:\n"
+                    "    spec = importlib.util.spec_from_file_location('run_probe', run_path)\n"
+                    "    m = importlib.util.module_from_spec(spec)\n"
+                    "    spec.loader.exec_module(m)\n"
+                    "    m.ensure_std_streams(log_path)\n"
+                    "    from uvicorn.logging import DefaultFormatter\n"
+                    "    fmt = DefaultFormatter('%(levelprefix)s %(message)s')\n"
+                    "    assert sys.stdout is not None and sys.stderr is not None\n"
+                    "    print('PYTHONW_OK')\n"
+                    "    sys.stdout.flush()\n"
+                    "    open(res_path, 'w', encoding='utf-8').write(f'OK:{fmt.use_colors}')\n"
+                    "except Exception:\n"
+                    "    open(res_path, 'w', encoding='utf-8').write('ERR:' + traceback.format_exc())\n"
+                )
+            subprocess.run([pythonw_exe, probe_py], check=False, timeout=20)
+            res_content = open(result_txt, encoding="utf-8").read()
+            assert res_content.startswith("OK:"), f"pythonw.exe thất bại: {res_content}"
+
+
 if __name__ == "__main__":
     test_sql_safety_source_adapter()
     print("test_sql_safety_source_adapter: PASSED")
@@ -1556,4 +1645,6 @@ if __name__ == "__main__":
     print("test_ma_may_lookup_no_dup_no_miss_and_strict_1to1: PASSED")
     test_default_reconcile_date_range_yesterday()
     print("test_default_reconcile_date_range_yesterday: PASSED")
+    test_launcher_autostart_xml_and_pythonw_safety()
+    print("test_launcher_autostart_xml_and_pythonw_safety: PASSED")
     print("ALL SAFETY & REGRESSION CHECKS PASSED!")

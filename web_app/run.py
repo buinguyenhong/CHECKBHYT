@@ -1,6 +1,52 @@
 import sys
 import os
 import socket
+import datetime
+
+_LOG_STREAM_HANDLES = []
+
+
+def ensure_std_streams(log_path: str = None):
+    """Đảm bảo sys.stdout và sys.stderr không bị None khi chạy ngầm qua pythonw.exe / Task Scheduler."""
+    os.environ["PYTHONIOENCODING"] = "utf-8"
+    os.environ.setdefault("PYTHONUTF8", "1")
+    os.environ.setdefault("PYTHONUNBUFFERED", "1")
+
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+
+    if not log_path:
+        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        log_path = os.path.join(project_root, "web_app_server.log")
+
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
+        stream = open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+        _LOG_STREAM_HANDLES.append(stream)
+    except Exception:
+        stream = open(os.devnull, "w", encoding="utf-8", errors="replace")
+        _LOG_STREAM_HANDLES.append(stream)
+
+    wrote_header = False
+    if sys.stdout is None:
+        sys.stdout = stream
+        wrote_header = True
+    if sys.stderr is None:
+        sys.stderr = stream
+        wrote_header = True
+
+    if wrote_header:
+        try:
+            stream.write(
+                f"\n--- AUTOSTART PYTHONW ({sys.executable}): "
+                f"{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ---\n"
+            )
+            stream.flush()
+        except Exception:
+            pass
+
+
+ensure_std_streams()
 
 # Tự động cấu hình mã hóa UTF-8 trên Windows để không bị lỗi Unicode charmap
 if hasattr(sys.stdout, 'reconfigure'):
@@ -13,7 +59,6 @@ if hasattr(sys.stderr, 'reconfigure'):
         sys.stderr.reconfigure(encoding='utf-8', errors='replace')
     except Exception:
         pass
-os.environ["PYTHONIOENCODING"] = "utf-8"
 
 # Hướng dẫn IT cài đặt nếu thiếu thư viện
 
@@ -77,4 +122,5 @@ if __name__ == "__main__":
     
     # Mặc định tắt reload khi chạy ổn định để tránh nhân bản worker gây tranh chấp cổng
     is_reload = bool(args.reload or os.environ.get("BHYT_RELOAD") == "1")
-    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=is_reload)
+    use_colors = bool(getattr(sys.stdout, "isatty", lambda: False)())
+    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=is_reload, use_colors=use_colors)

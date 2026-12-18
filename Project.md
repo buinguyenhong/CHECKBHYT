@@ -1255,7 +1255,9 @@ Nhằm đảm bảo hệ thống phản hồi tức thì và không bị treo đ
   - Sử dụng cờ `-u` và `PYTHONUNBUFFERED=1` để log không bị kẹt trong RAM.
   - Lắng nghe trạng thái cổng tối đa 15 giây (30 lần x 0.5s), phân biệt rõ giữa trường hợp tiến trình thực sự crash (`poll() != None` kèm exit code) và trường hợp hệ thống nạp chậm.
 - **Tự khởi động cùng hệ điều hành (Auto-start Service):**
-  - Đăng ký máy chủ chạy ngầm qua Windows Task Scheduler (`schtasks`) với tùy chọn khởi động cùng Windows (Boot) hoặc khi người dùng đăng nhập (Logon), sử dụng `pythonw.exe` để không hiện cửa sổ console.
+  - Đăng ký tác vụ `CheckBHYT_LAN_WebApp` qua Windows Task Scheduler bằng cấu hình XML chuẩn Server 24/7 (`build_autostart_task_xml()`, hỗ trợ tự nâng quyền UAC): đặt `WorkingDirectory` theo thư mục dự án, `ExecutionTimeLimit=PT0S` (chạy vô thời hạn), cho phép chạy khi dùng pin/UPS (`DisallowStartIfOnBatteries=false`, `StopIfGoingOnBatteries=false`), trễ `15s` khi khởi động máy (`BootTrigger` / `SYSTEM`) hoặc `10s` khi đăng nhập (`LogonTrigger`), tự khởi động lại tối đa 3 lần nếu lỗi (`RestartOnFailure`), kèm nút **"Chạy thử tác vụ ngay"** (`test_run_autostart()`).
+  - `web_app/run.py` tích hợp `ensure_std_streams()` tự động chuyển hướng `sys.stdout`/`sys.stderr` sang `web_app_server.log` và tắt `use_colors` khi không có TTY, khắc phục triệt để lỗi `NoneType.isatty` khi chạy ngầm qua `pythonw.exe`.
+  - `CONFIG_FILE` (`launcher_config.json`) dùng đường dẫn tuyệt đối theo `BASE_DIR` của `LaunchWebBHYT.py`.
 
 ## 22. Hệ thống Kiểm tra XML Độc lập V2 (Tab 9 - XML Validator V2)
 

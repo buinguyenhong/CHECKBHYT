@@ -6,11 +6,107 @@ import threading
 import datetime
 import time
 import subprocess
+import tempfile
+import getpass
+from xml.sax.saxutils import escape as xml_escape
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
-# Cấu hình lưu trữ
-CONFIG_FILE = "launcher_config.json"
+# Cấu hình lưu trữ (cố định tuyệt đối theo thư mục chứa Launcher)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(BASE_DIR, "launcher_config.json")
+TASK_NAME = "CheckBHYT_LAN_WebApp"
+
+
+def build_autostart_task_xml(
+    python_exe: str,
+    run_script_path: str,
+    folder: str,
+    port,
+    mode: str = "boot",
+    user_id: str = None,
+) -> str:
+    """
+    Sinh XML chuẩn Windows Task Scheduler (version 1.2) cho CheckBHYT LAN WebApp:
+    - ExecutionTimeLimit = PT0S (chạy 24/7 vô thời hạn, không bị tự tắt sau 72h).
+    - DisallowStartIfOnBatteries / StopIfGoingOnBatteries = false (an toàn khi chạy UPS/pin).
+    - WorkingDirectory = thư mục dự án, Delay 10–15s sau boot/logon, RestartOnFailure 3 lần.
+    """
+    port_int = int(port)
+    cmd_escaped = xml_escape(str(python_exe))
+    args_escaped = xml_escape(f'-u "{run_script_path}" --port {port_int}')
+    cwd_escaped = xml_escape(str(folder))
+
+    if mode == "boot":
+        trigger_xml = """    <BootTrigger>
+      <Enabled>true</Enabled>
+      <Delay>PT15S</Delay>
+    </BootTrigger>"""
+        principal_xml = """    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>"""
+    else:
+        resolved_user = str(user_id or "").strip()
+        if not resolved_user:
+            cur_user = getpass.getuser()
+            cur_domain = os.environ.get("USERDOMAIN", "").strip()
+            resolved_user = f"{cur_domain}\\{cur_user}" if cur_domain else cur_user
+        uid_escaped = xml_escape(resolved_user)
+        trigger_xml = f"""    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <Delay>PT10S</Delay>
+      <UserId>{uid_escaped}</UserId>
+    </LogonTrigger>"""
+        principal_xml = f"""    <Principal id="Author">
+      <UserId>{uid_escaped}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>"""
+
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>CheckBHYT LAN WebApp Auto-Start Server (Port {port_int})</Description>
+  </RegistrationInfo>
+  <Triggers>
+{trigger_xml}
+  </Triggers>
+  <Principals>
+{principal_xml}
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{cmd_escaped}</Command>
+      <Arguments>{args_escaped}</Arguments>
+      <WorkingDirectory>{cwd_escaped}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"""
 
 class BHYTLauncher:
     def __init__(self, root):
@@ -954,12 +1050,74 @@ class BHYTLauncher:
         )
         self.btn_unreg_autostart.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=10, padx=(5, 0))
 
+        # Test run button (kiểm chứng trực tiếp tác vụ Task Scheduler không cần khởi động lại máy)
+        btn_test_frame = tk.Frame(self.frame_autostart, bg=self.card_bg)
+        btn_test_frame.pack(fill=tk.X, pady=(6, 0))
+
+        self.btn_test_autostart = tk.Button(
+            btn_test_frame,
+            text="Chạy thử tác vụ ngay (Kiểm chứng Task Scheduler)",
+            command=self.test_run_autostart_thread,
+            font=("Segoe UI", 9, "bold"),
+            bg=self.accent_blue,
+            fg=self.text_main,
+            activebackground="#2563eb",
+            activeforeground="white",
+            bd=0,
+            cursor="hand2"
+        )
+        self.btn_test_autostart.pack(fill=tk.X, ipady=8)
+
+    def _run_schtasks_with_uac(self, args_str: str) -> bool:
+        """Gọi schtasks dưới quyền Administrator qua hộp thoại UAC của Windows."""
+        try:
+            import ctypes
+            ret = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", "schtasks.exe", args_str, None, 0
+            )
+            return bool(ret and int(ret) > 32)
+        except Exception:
+            return False
+
+    def _query_autostart_task_details(self):
+        """Trả về (exists, run_as_mode, last_result) của tác vụ CheckBHYT_LAN_WebApp."""
+        cmd = ["schtasks", "/query", "/tn", TASK_NAME, "/v", "/fo", "LIST"]
+        res = subprocess.run(cmd, capture_output=True, text=True, creationflags=0x08000000)
+        if res.returncode != 0:
+            # Fallback thử /query cơ bản (trường hợp user thường xem trạng thái task SYSTEM)
+            res_basic = subprocess.run(
+                ["schtasks", "/query", "/tn", TASK_NAME],
+                capture_output=True,
+                text=True,
+                creationflags=0x08000000,
+            )
+            if res_basic.returncode == 0:
+                return True, "Đã đăng ký", ""
+            return False, "", ""
+
+        out = res.stdout or ""
+        mode_lbl = "Đã đăng ký"
+        last_res = ""
+        for line in out.splitlines():
+            low = line.lower()
+            if "run as user:" in low or "chạy dưới tên:" in low:
+                val = line.split(":", 1)[1].strip()
+                if "SYSTEM" in val.upper():
+                    mode_lbl = "Khởi động cùng Windows (SYSTEM)"
+                elif val:
+                    mode_lbl = f"Khi đăng nhập ({val})"
+            elif "last result:" in low or "kết quả lần cuối:" in low:
+                last_res = line.split(":", 1)[1].strip()
+        return True, mode_lbl, last_res
+
     def update_autostart_status(self):
         try:
-            cmd = ["schtasks", "/query", "/tn", "CheckBHYT_LAN_WebApp"]
-            res = subprocess.run(cmd, capture_output=True, text=True, creationflags=0x08000000)
-            if res.returncode == 0:
-                self.autostart_status_text.set("ĐÃ KÍCH HOẠT (ACTIVE) ✅")
+            exists, mode_lbl, last_res = self._query_autostart_task_details()
+            if exists:
+                extra = f" | {mode_lbl}" if mode_lbl else ""
+                if last_res:
+                    extra += f" | Mã cuối: {last_res}"
+                self.autostart_status_text.set(f"ĐÃ KÍCH HOẠT ✅{extra}")
                 self.lbl_autostart_status.configure(fg=self.accent_green)
             else:
                 self.autostart_status_text.set("CHƯA KÍCH HOẠT (INACTIVE) ❌")
@@ -971,67 +1129,184 @@ class BHYTLauncher:
     def register_autostart(self):
         if not self.validate_inputs():
             return
-            
+
         folder = self.folder_path.get().strip()
         port = self.port_val.get().strip()
-        
-        # Locate pythonw.exe in venv or system python
+        self.save_config()
+
         pythonw_path = self.get_pythonw_exe(folder)
-            
         run_script_path = os.path.join(folder, "web_app", "run.py")
         mode = self.autostart_mode.get()
-        
-        tr_command = f'"{pythonw_path}" "{run_script_path}" --port {port}'
-        
-        if mode == "boot":
-            cmd = [
-                "schtasks", "/create", 
-                "/tn", "CheckBHYT_LAN_WebApp", 
-                "/tr", tr_command, 
-                "/sc", "onstart", 
-                "/ru", "SYSTEM", 
-                "/f"
-            ]
-        else:
-            cmd = [
-                "schtasks", "/create", 
-                "/tn", "CheckBHYT_LAN_WebApp", 
-                "/tr", tr_command, 
-                "/sc", "onlogon", 
-                "/f"
-            ]
-            
+        xml_content = build_autostart_task_xml(
+            python_exe=pythonw_path,
+            run_script_path=run_script_path,
+            folder=folder,
+            port=port,
+            mode=mode,
+        )
+
+        xml_path = None
         try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=".xml", prefix="checkbhyt_task_", delete=False, encoding="utf-16"
+            ) as tf:
+                tf.write(xml_content)
+                xml_path = tf.name
+
+            cmd = ["schtasks", "/create", "/tn", TASK_NAME, "/xml", xml_path, "/f"]
             res = subprocess.run(cmd, capture_output=True, text=True, creationflags=0x08000000)
             if res.returncode == 0:
-                messagebox.showinfo("Thành công", "Đăng ký tác vụ tự khởi động cùng Windows thành công! ✅")
+                messagebox.showinfo(
+                    "Thành công",
+                    f"Đăng ký tác vụ tự khởi động ({mode.upper()}) cùng Windows thành công! ✅\n\n"
+                    f"Bạn có thể bấm 'Chạy thử tác vụ ngay' bên dưới để kiểm chứng ngay lập tức."
+                )
                 self.update_autostart_status()
+                return
+
+            error_msg = res.stderr or res.stdout or "Không rõ lỗi."
+            if "Access is denied" in error_msg or "Từ chối truy cập" in error_msg or res.returncode == 5:
+                uac_args = f'/create /tn "{TASK_NAME}" /xml "{xml_path}" /f'
+                if self._run_schtasks_with_uac(uac_args):
+                    verified = False
+                    for _ in range(20):
+                        time.sleep(0.3)
+                        exists, _, _ = self._query_autostart_task_details()
+                        if exists:
+                            verified = True
+                            break
+                    self.update_autostart_status()
+                    if verified:
+                        messagebox.showinfo(
+                            "Thành công",
+                            "Đã cấp quyền Administrator và đăng ký tác vụ tự khởi động cùng Windows thành công! ✅\n\n"
+                            "Bạn có thể bấm 'Chạy thử tác vụ ngay' bên dưới để kiểm chứng."
+                        )
+                        return
+                messagebox.showerror(
+                    "Lỗi phân quyền",
+                    "Đăng ký khởi động cùng hệ thống cần quyền Administrator.\n\n"
+                    "Vui lòng chấp nhận hộp thoại UAC hoặc mở Launcher bằng 'Run as administrator' rồi thử lại!"
+                )
             else:
-                error_msg = res.stderr or res.stdout or "Không rõ lỗi."
-                if "Access is denied" in error_msg or "Từ chối truy cập" in error_msg or res.returncode == 5:
-                    messagebox.showerror(
-                        "Lỗi phân quyền", 
-                        "Đăng ký khởi động cùng hệ thống cần quyền Administrator.\n\n"
-                        "Vui lòng tắt ứng dụng này, sau đó click chuột phải vào file Launcher và chọn 'Run as administrator' để thực hiện lại!"
-                    )
-                else:
-                    messagebox.showerror("Thất bại", f"Đăng ký thất bại: {error_msg}")
+                messagebox.showerror("Thất bại", f"Đăng ký thất bại: {error_msg}")
         except Exception as e:
             messagebox.showerror("Lỗi hệ thống", f"Không thể kích hoạt Task Scheduler: {e}")
+        finally:
+            if xml_path and os.path.exists(xml_path):
+                try:
+                    os.remove(xml_path)
+                except Exception:
+                    pass
 
     def unregister_autostart(self):
-        cmd = ["schtasks", "/delete", "/tn", "CheckBHYT_LAN_WebApp", "/f"]
+        cmd = ["schtasks", "/delete", "/tn", TASK_NAME, "/f"]
         try:
             res = subprocess.run(cmd, capture_output=True, text=True, creationflags=0x08000000)
             if res.returncode == 0:
                 messagebox.showinfo("Thành công", "Đã xóa tác vụ tự khởi động cùng Windows thành công! ❌")
                 self.update_autostart_status()
-            else:
-                error_msg = res.stderr or res.stdout or "Nhiệm vụ chưa đăng ký."
-                messagebox.showinfo("Thông tin", f"Hủy đăng ký: {error_msg}")
-                self.update_autostart_status()
+                return
+
+            error_msg = res.stderr or res.stdout or "Nhiệm vụ chưa đăng ký."
+            if "Access is denied" in error_msg or "Từ chối truy cập" in error_msg or res.returncode == 5:
+                if self._run_schtasks_with_uac(f'/delete /tn "{TASK_NAME}" /f'):
+                    for _ in range(15):
+                        time.sleep(0.3)
+                        exists, _, _ = self._query_autostart_task_details()
+                        if not exists:
+                            break
+                    self.update_autostart_status()
+                    messagebox.showinfo("Thành công", "Đã xóa tác vụ tự khởi động cùng Windows thành công! ❌")
+                    return
+            messagebox.showinfo("Thông tin", f"Hủy đăng ký: {error_msg}")
+            self.update_autostart_status()
         except Exception as e:
             messagebox.showerror("Lỗi", f"Không thể xóa nhiệm vụ: {e}")
+
+    def test_run_autostart_thread(self):
+        if not self.validate_inputs():
+            return
+        self.btn_test_autostart.configure(state=tk.DISABLED, text="Đang chạy thử tác vụ qua Task Scheduler...")
+        threading.Thread(target=self.test_run_autostart, daemon=True).start()
+
+    def test_run_autostart(self):
+        folder = self.folder_path.get().strip()
+        port = int(self.port_val.get().strip())
+        try:
+            exists, _, _ = self._query_autostart_task_details()
+            if not exists:
+                self.root.after(
+                    0,
+                    lambda: messagebox.showwarning(
+                        "Chưa đăng ký",
+                        "Nhiệm vụ CheckBHYT_LAN_WebApp chưa được kích hoạt. Vui lòng bấm 'Kích hoạt tự động chạy' trước!",
+                    ),
+                )
+                return
+
+            if self.is_port_active(port):
+                self.stop_server_on_port_sync(port)
+                time.sleep(0.8)
+
+            res = subprocess.run(
+                ["schtasks", "/run", "/tn", TASK_NAME],
+                capture_output=True,
+                text=True,
+                creationflags=0x08000000,
+            )
+            if res.returncode != 0:
+                err_txt = res.stderr or res.stdout or ""
+                if "Access is denied" in err_txt or "Từ chối truy cập" in err_txt or res.returncode == 5:
+                    if not self._run_schtasks_with_uac(f'/run /tn "{TASK_NAME}"'):
+                        self.root.after(0, lambda: messagebox.showerror("Lỗi phân quyền", "Không đủ quyền chạy thử tác vụ SYSTEM."))
+                        return
+                else:
+                    self.root.after(0, lambda m=err_txt: messagebox.showerror("Lỗi chạy thử", f"Không thể chạy tác vụ: {m}"))
+                    return
+
+            started = False
+            for _ in range(30):
+                time.sleep(0.5)
+                if self.is_port_active(port):
+                    started = True
+                    break
+
+            self.root.after(0, self.update_autostart_status)
+            if started:
+                self.root.after(
+                    0,
+                    lambda: messagebox.showinfo(
+                        "Chạy thử thành công ✅",
+                        f"Task Scheduler đã khởi động WebApp ngầm thành công trên cổng {port}!\n"
+                        f"Máy chủ sẽ tự động chạy lại mỗi khi Windows khởi động.",
+                    ),
+                )
+            else:
+                log_tail = ""
+                log_path = os.path.join(folder, "web_app_server.log")
+                if os.path.exists(log_path):
+                    try:
+                        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+                            log_tail = "".join(f.readlines()[-12:])
+                    except Exception:
+                        pass
+                self.root.after(
+                    0,
+                    lambda lt=log_tail: messagebox.showerror(
+                        "Chưa mở được cổng",
+                        f"Đã gửi lệnh chạy Task Scheduler nhưng cổng {port} chưa phản hồi sau 15 giây.\n\nLog gần nhất:\n{lt or '(Chưa có log)'}",
+                    ),
+                )
+        except Exception as e:
+            self.root.after(0, lambda err=str(e): messagebox.showerror("Lỗi", f"Lỗi khi chạy thử tác vụ: {err}"))
+        finally:
+            self.root.after(
+                0,
+                lambda: self.btn_test_autostart.configure(
+                    state=tk.NORMAL, text="Chạy thử tác vụ ngay (Kiểm chứng Task Scheduler)"
+                ),
+            )
 
     def on_closing(self):
         self.stop_check_event.set()

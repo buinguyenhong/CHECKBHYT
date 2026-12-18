@@ -56,6 +56,30 @@ Nguyên tắc:
 
 ## Nhật ký thay đổi
 
+## 2026-12-18 18:05 - Antigravity (Sửa Lỗi Tự Khởi Động Khi Bật Máy Trên `LaunchWebBHYT.py` & `web_app/run.py`)
+
+### Mục tiêu
+- Khắc phục triệt để tình trạng CheckBHYT Launcher cấu hình tự khởi động cùng Windows nhưng máy chủ không tự chạy lại sau khi khởi động lại máy.
+
+### Nguyên nhân & Thay đổi
+- **Chống crash `pythonw.exe` tại `web_app/run.py`:**
+  - Khi Task Scheduler chạy ngầm qua `pythonw.exe`, `sys.stdout`/`sys.stderr` mang giá trị `None`, khiến `uvicorn.run(...)` crash ngay lúc khởi tạo `DefaultFormatter` (`AttributeError: 'NoneType' object has no attribute 'isatty'`).
+  - Bổ sung `ensure_std_streams()` tự động chuyển hướng `sys.stdout`/`sys.stderr` ra `web_app_server.log` (UTF-8, line-buffered, fallback `os.devnull`) và truyền `use_colors=bool(getattr(sys.stdout, "isatty", lambda: False)())` vào `uvicorn.run()`.
+- **Nâng cấp đăng ký Task Scheduler XML chuẩn Server 24/7 tại `LaunchWebBHYT.py`:**
+  - Thêm `build_autostart_task_xml()` đăng ký tác vụ `CheckBHYT_LAN_WebApp` bằng XML (`schtasks /create /xml ...`) thay cho `/tr` đơn thuần: đặt `WorkingDirectory` theo thư mục dự án, `ExecutionTimeLimit=PT0S` (không tự tắt sau 72h), `DisallowStartIfOnBatteries=false`, `StopIfGoingOnBatteries=false`, `BootTrigger` delay `PT15S` (`S-1-5-18` `SYSTEM`) / `LogonTrigger` delay `PT10S`, và `RestartOnFailure` 3 lần.
+  - Cố định `CONFIG_FILE` theo `BASE_DIR`, hỗ trợ tự nâng quyền UAC (`ShellExecuteW(..., "runas", ...)`) khi đăng ký/xóa/chạy thử tác vụ cần quyền Administrator, và bổ sung nút **"Chạy thử tác vụ ngay (Kiểm chứng Task Scheduler)"** (`test_run_autostart()`).
+- `tests/test_safety_and_regression.py`: bổ sung `test_launcher_autostart_xml_and_pythonw_safety()`.
+- `Project.md`, `INSTALL_WEB.md`, `xml_validation_tool_spec.md`: đồng bộ tài liệu.
+
+### Nghiệp vụ ảnh hưởng
+- Máy chủ LAN WebApp khởi động ngầm ổn định khi Windows boot hoặc user logon và ghi log đầy đủ vào `web_app_server.log`. (Trên máy chủ cũ, cần mở Tab 3 Launcher bấm lại **"Kích hoạt tự động chạy"** 1 lần để cập nhật tác vụ sang cấu hình XML mới.)
+
+### Kiểm tra
+- `.\.venv\Scripts\python.exe -m py_compile LaunchWebBHYT.py web_app/run.py`
+- `.\.venv\Scripts\python.exe tests\test_xml_v2.py`
+- `.\.venv\Scripts\python.exe tests\test_safety_and_regression.py`
+- `.\.venv\Scripts\python.exe tests\test_validation_integration.py`
+
 ## 2026-12-18 14:25 - Antigravity (Siết Chặt Khớp Chính Xác Nghiệp Vụ Rà Soát Mã Máy & Đồng Bộ Archive)
 
 ### Mục tiêu

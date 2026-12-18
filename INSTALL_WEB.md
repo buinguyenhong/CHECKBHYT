@@ -132,5 +132,5 @@ python LaunchWebBHYT.py
 ```
 * **Tab 1: Thiết lập & Cài đặt môi trường:** Nhấn "Kích hoạt cài đặt thư viện & Chromium RPA" để tự động cài `requirements.txt` và Playwright Chromium vào môi trường ảo `.venv`.
 * **Tab 2: Vận hành Hệ thống:** Khởi chạy máy chủ LAN WebApp chạy ngầm trong Windows, giám sát trạng thái máy chủ (ONLINE / STOPPED), kiểm tra IP LAN và mở trực tiếp trang quản trị (bao gồm `/portal-automation` với ô chọn Tháng/Năm quyết toán `#b_nam`, nút chạy gộp liên hoàn B $\rightarrow$ C $\rightarrow$ Đối soát, tự động xác thực `PK\x03\x04`, vượt phân trang >10 trang và cảnh báo `partial` nếu có gói lỗi).
-* **Tab 3: Tự động khởi động (Auto-start):** Đăng ký tự động chạy cùng Windows Task Scheduler chỉ với 1 click chuột mà không cần cấu hình file batch thủ công.
+* **Tab 3: Tự động khởi động (Auto-start):** Đăng ký tự động chạy cùng Windows Task Scheduler (`CheckBHYT_LAN_WebApp`) bằng cấu hình XML chuẩn Server 24/7 (`ExecutionTimeLimit=PT0S`, `WorkingDirectory`, chạy cả khi dùng UPS/pin, độ trễ 15s sau boot + tự nâng quyền UAC nếu cần, log tự động ghi về `web_app_server.log`), kèm nút **"Chạy thử tác vụ ngay"** để kiểm chứng trực tiếp không cần khởi động lại máy.
 
