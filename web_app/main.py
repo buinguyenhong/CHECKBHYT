@@ -2392,7 +2392,7 @@ async def enrich_admin_loi_ma_may(
             "target_count": res.get("target_count", 0),
             "enriched_count": res.get("enriched_count", 0),
             "lookup_rows": res.get("lookup_rows", 0),
-            "message": f"Đã tra cứu xong {res.get('enriched_count', 0)}/{res.get('target_count', 0)} dòng lỗi Mã máy từ SQL Server.",
+            "message": f"Đã tra cứu xong {res.get('enriched_count', 0)}/{res.get('target_count', 0)} dòng lỗi Mã máy (SQL trả về {res.get('lookup_rows', 0)} dòng).",
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Lỗi tra cứu Mã máy SQL: {str(e)}")

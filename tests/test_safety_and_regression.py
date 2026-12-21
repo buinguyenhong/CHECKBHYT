@@ -1327,8 +1327,8 @@ def test_ma_may_lookup_no_dup_no_miss_and_strict_1to1():
         his_service.discard_conn = orig_discard_conn
 
     # 3. Matching chặt chẽ:
-    # - Không có STT nhưng có MA_DICH_VU -> ghép chuẩn theo thời gian qua mốc tháng, tách rỗng vs không rỗng, 1-1
-    # - Có STT nhưng lệch STT trên SQL -> KHÔNG ghép gần đúng
+    # - Ca Nội trú có 'Chi tiết thứ N' lệch cột x.STT trên SQL nhưng đúng cặp (MA_LK, MA_DICH_VU) -> khớp được ở Pass 2
+    # - Lỗi thiếu MA_MAY: nếu cặp (MA_LK, MA_DICH_VU) có dòng rỗng -> KHÔNG cướp dòng đã có MA_MAY hợp lệ
     # - Không có cả MA_DICH_VU lẫn STT -> KHÔNG ghép bừa theo MA_LK
     # - Không ghép nhầm dịch vụ khác qua STT=5
     rec_missing_t11 = Record(
@@ -1345,11 +1345,6 @@ def test_ma_may_lookup_no_dup_no_miss_and_strict_1to1():
         id=3, ma_lk="26.060001", ho_ten="BN A", ma_the="DN1", ten_khoa="Khoa Nội",
         ngay_ra_vien=datetime.date(2026, 12, 2), type_group="LOI", status="PENDING",
         maloi="XML3", motaloi="DVKT 01.0281.1510 thuộc danh mục PHẢI CÓ MÃ MÁY ĐI KÈM",
-    )
-    rec_stt_mismatch = Record(
-        id=4, ma_lk="26.060001", ho_ten="BN A", ma_the="DN1", ten_khoa="Khoa Nội",
-        ngay_ra_vien=datetime.date(2026, 12, 2), type_group="LOI", status="PENDING",
-        maloi="XML3", motaloi="Chi tiết thứ 99: DVKT 01.0281.1510 thuộc danh mục PHẢI CÓ MÃ MÁY ĐI KÈM",
     )
     rec_no_dv_no_stt = Record(
         id=5, ma_lk="26.060001", ho_ten="BN A", ma_the="DN1", ten_khoa="Khoa Nội",
@@ -1374,16 +1369,44 @@ def test_ma_may_lookup_no_dup_no_miss_and_strict_1to1():
         },
     ]
     matched = match_lookup_rows_to_records(
-        [rec_stt_mismatch, rec_no_dv_no_stt, rec_missing_t11, rec_fmt_t12, rec_extra_unmatched, rec_wrong_stt_other_dv],
+        [rec_no_dv_no_stt, rec_missing_t11, rec_fmt_t12, rec_extra_unmatched, rec_wrong_stt_other_dv],
         sql_pool,
     )
-    assert len(matched) == 2, f"Chỉ 2 bản ghi không STT hợp lệ được khớp, thực tế: {len(matched)}"
+    assert len(matched) == 2, f"Chỉ 2 dòng SQL nên chỉ được khớp tối đa 2 record, thực tế: {len(matched)}"
     assert rec_missing_t11.ngay_yl == "28/11/2026 09:00" and rec_missing_t11.ma_may == ""
     assert rec_fmt_t12.ngay_yl == "02/12/2026 08:00" and rec_fmt_t12.ma_may == "MAY_SAI_01"
-    assert not rec_extra_unmatched.ten_dich_vu, "Không được dùng lại dòng SQL đã gán cho bản ghi khác"
-    assert not rec_stt_mismatch.ten_dich_vu, "Không được ghép gần đúng khi đã có STT nhưng lệch STT trên SQL"
+    assert not rec_extra_unmatched.ten_dich_vu, "Không được dùng lại dòng SQL đã gán hoặc cướp dòng đã có MA_MAY"
     assert not rec_no_dv_no_stt.ten_dich_vu, "Không được ghép bừa theo MA_LK khi thiếu cả MA_DICH_VU và STT"
     assert not rec_wrong_stt_other_dv.ten_dich_vu, "Không được ghép nhầm dịch vụ 01.0281.1510 qua STT=5 cho 99.9999.9999"
+
+    # 3b. Kịch bản ca Nội trú thực tế: cổng báo 'Chi tiết thứ 104' nhưng XML3_CV130 lưu STT=18,
+    #     và có 1 dòng đã điền MA_MAY hợp lệ + 1 dòng MA_MAY rỗng -> chỉ lỗi thiếu khớp dòng rỗng, không cướp dòng hợp lệ.
+    rec_ip_1 = Record(
+        id=10, ma_lk="26.048594", ho_ten="BN NOI TRU", ma_the="TQ1", ten_khoa="Khoa Ngoại thần kinh",
+        ngay_ra_vien=datetime.date(2026, 11, 17), type_group="LOI", status="PENDING",
+        maloi="XML3", motaloi="Chi tiết thứ 104: DVKT 17.0011.0237 thuộc danh mục DANH SÁCH DVKT PHẢI CÓ MÃ MÁY ĐI KÈM",
+    )
+    rec_ip_2_extra = Record(
+        id=11, ma_lk="26.048594", ho_ten="BN NOI TRU", ma_the="TQ1", ten_khoa="Khoa Ngoại thần kinh",
+        ngay_ra_vien=datetime.date(2026, 11, 17), type_group="LOI", status="PENDING",
+        maloi="XML3", motaloi="Chi tiết thứ 108: DVKT 17.0011.0237 thuộc danh mục DANH SÁCH DVKT PHẢI CÓ MÃ MÁY ĐI KÈM",
+    )
+    ip_sql_pool = [
+        {
+            "STT": 15, "MA_LK": "26.048594", "MA_DICH_VU": "17.0011.0237", "TEN_DICH_VU": "Điều trị tia hồng ngoại (đã có máy)",
+            "NGAY_YL": "16/11/2026 07:00", "NGAY_TH_YL": "", "NGAY_KQ": "", "NGUOI_THUC_HIEN": "BS HỢP LỆ",
+            "TenPhongBan": "Khoa Phục hồi chức năng", "MA_MAY": "PHCN.01.001",
+        },
+        {
+            "STT": 18, "MA_LK": "26.048594", "MA_DICH_VU": "17.0011.0237", "TEN_DICH_VU": "Điều trị bằng tia hồng ngoại",
+            "NGAY_YL": "17/11/2026 07:00", "NGAY_TH_YL": "", "NGAY_KQ": "", "NGUOI_THUC_HIEN": "NGUYỄN ĐÌNH QUANG",
+            "TenPhongBan": "Khoa Phục hồi chức năng", "MA_MAY": "",
+        },
+    ]
+    matched_ip = match_lookup_rows_to_records([rec_ip_1, rec_ip_2_extra], ip_sql_pool)
+    assert len(matched_ip) == 1, f"Chỉ được khớp đúng 1 dòng MA_MAY rỗng cho lỗi thiếu mã máy Nội trú, thực tế: {len(matched_ip)}"
+    assert rec_ip_1.ngay_yl == "17/11/2026 07:00" and rec_ip_1.khoa_thuc_hien == "Khoa Phục hồi chức năng" and rec_ip_1.ma_may == ""
+    assert not rec_ip_2_extra.ten_dich_vu, "Không được cướp dòng đã có MA_MAY='PHCN.01.001'"
 
     # 4. enrich_ma_may_records: already_assigned reservation (force_refresh=False) & stale cleanup kể cả Archive (force_refresh=True)
     engine = create_engine("sqlite:///:memory:")

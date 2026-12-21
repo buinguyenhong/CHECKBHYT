@@ -56,6 +56,28 @@ Nguyên tắc:
 
 ## Nhật ký thay đổi
 
+## 2026-12-21 09:26 - Antigravity (Khôi Phục Tra Cứu Mã Máy Cho Ca Nội Trú Bị Lệch `x.STT` Trong `XML3_CV130`)
+
+### Mục tiêu
+- Khắc phục lỗi các ca **Nội trú** không tra cứu được Mã máy sau commit `3d18e33` (trong khi các ca Ngoại trú vẫn chạy được).
+
+### Nguyên nhân & Thay đổi
+- **Nguyên nhân gốc:** Commit `3d18e33` thêm điều kiện chặn `or stt is not None` tại Lượt 2 (`COUNTIFS`) trong `match_lookup_rows_to_records()`. Vì gần như mọi dòng lỗi `MA_MAY` từ Cổng BHYT đều kèm cụm `"Chi tiết thứ N"`, điều kiện này tắt hoàn toàn Lượt 2. Ca Ngoại trú ít dịch vụ/vật tư nên `x.STT` khớp ngay Lượt 1; ca Nội trú có nhiều vật tư/tiền giường làm `"Chi tiết thứ N"` lệch với `x.STT` trên `dbo.XML3_CV130` nên bị bỏ trắng.
+- `web_app/services/ma_may_lookup_service.py`:
+  - Khôi phục Lượt 2 (`COUNTIFS` theo thứ tự `NGAY_YL` trong đúng cặp `(MA_LK, MA_DICH_VU)`) cho các dòng trượt Lượt 1 kể cả khi có `Chi tiết thứ N`; giữ nguyên chặn khi thiếu `MA_DICH_VU`.
+  - Siết an toàn cho lỗi thiếu `MA_MAY` ở Lượt 2: nếu cặp `(MA_LK, MA_DICH_VU)` có ít nhất 1 dòng `MA_MAY` rỗng thì **chỉ** khớp với dòng rỗng (`allow_opposite_ma_may_fallback=False`), không cướp dòng đã có `MA_MAY` hợp lệ; chỉ fallback sang dòng có `MA_MAY` khi khoa đã điền hết trên HIS.
+- `web_app/main.py`:
+  - Cập nhật thông báo `POST /api/records/admin/loi/enrich-ma-may` hiển thị thêm `(SQL trả về {lookup_rows} dòng)`.
+- `tests/test_safety_and_regression.py`:
+  - Cập nhật `test_ma_may_lookup_no_dup_no_miss_and_strict_1to1()` bổ sung kịch bản ca Nội trú `26.048594` lệch `Chi tiết thứ 104` vs `STT=18` và kiểm chứng không cướp dòng đã có `MA_MAY='PHCN.01.001'`.
+- `Project.md`, `INSTALL_WEB.md`, `xml_validation_tool_spec.md`: đồng bộ tài liệu.
+
+### Kiểm tra
+- `.\.venv\Scripts\python.exe -m py_compile web_app/services/ma_may_lookup_service.py web_app/main.py`
+- `.\.venv\Scripts\python.exe tests\test_xml_v2.py`
+- `.\.venv\Scripts\python.exe tests\test_safety_and_regression.py`
+- `.\.venv\Scripts\python.exe tests\test_validation_integration.py`
+
 ## 2026-12-18 18:05 - Antigravity (Sửa Lỗi Tự Khởi Động Khi Bật Máy Trên `LaunchWebBHYT.py` & `web_app/run.py`)
 
 ### Mục tiêu

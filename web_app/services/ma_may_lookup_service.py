@@ -691,13 +691,23 @@ def match_lookup_rows_to_records(
             matched_rec_indices.add(idx_rec)
             _assign_match(rec, dv, picked_idx)
 
-    # Pass 2 (Tầng 2): Chỉ áp dụng cho bản ghi KHÔNG có STT nhưng có MA_DICH_VU -> khớp theo thứ tự thời gian (COUNTIFS).
-    # - Bản ghi có STT nhưng không khớp đúng STT: bỏ qua (không ghép gần đúng) để IT kiểm tra tay.
-    # - Bản ghi không có cả STT lẫn MA_DICH_VU: bỏ qua (không ghép bừa theo MA_LK).
+    # Pass 2 (Tầng 2): Fallback theo thứ tự thời gian (COUNTIFS) trong phạm vi đúng cặp (MA_LK, MA_DICH_VU).
+    # Khắc phục trường hợp ca Nội trú có 'Chi tiết thứ N' bị lệch với cột x.STT trong dbo.XML3_CV130.
+    # - Bản ghi không có MA_DICH_VU: bỏ qua (không ghép bừa theo MA_LK).
+    # - Lỗi thiếu MA_MAY: nếu cặp (MA_LK, MA_DICH_VU) có ít nhất 1 dòng MA_MAY rỗng thì chỉ khớp dòng rỗng,
+    #   không cướp dòng đã có MA_MAY hợp lệ; chỉ fallback sang dòng có MA_MAY khi khoa đã điền hết trên HIS.
     for idx_rec, (rec, lk, dv, stt, is_fmt_err) in enumerate(parsed_recs):
-        if idx_rec in matched_rec_indices or stt is not None or not dv:
+        if idx_rec in matched_rec_indices or not dv:
             continue
-        picked_idx = _pick_unused(by_lk_dv.get((lk, dv), []), is_fmt_err)
+        candidates = by_lk_dv.get((lk, dv), [])
+        if not candidates:
+            continue
+        if not is_fmt_err:
+            has_any_empty_ma_may = any(_is_empty_ma_may(sorted_rows[i].get("MA_MAY")) for i in candidates)
+            allow_fallback = not has_any_empty_ma_may
+        else:
+            allow_fallback = True
+        picked_idx = _pick_unused(candidates, is_fmt_err, allow_opposite_ma_may_fallback=allow_fallback)
         if picked_idx is not None:
             matched_rec_indices.add(idx_rec)
             _assign_match(rec, dv, picked_idx)
