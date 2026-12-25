@@ -73,45 +73,128 @@ def _xml_datetime_sort_key(val: Any) -> str:
     return "999999999999"
 
 
-def _merge_lookup_row(rows_out: List[Dict[str, Any]], seen_idx_map: Dict[tuple, int], item: Dict[str, Any]) -> None:
-    """Khử trùng kết quả SQL và gộp các cột còn thiếu (ưu tiên giữ bản ghi có TenPhongBan/NguoiThucHien)."""
-    lk = item.get("MA_LK") or ""
-    dv = item.get("MA_DICH_VU") or ""
-    stt = item.get("STT")
-    if stt is not None:
-        rk = (lk, dv, stt)
-    else:
-        rk = (
-            lk,
-            dv,
-            item.get("NGAY_YL") or "",
-            item.get("NGAY_TH_YL") or "",
-            item.get("NGAY_KQ") or "",
-            item.get("NGUOI_THUC_HIEN") or "",
-            item.get("MA_MAY") or "",
-        )
+def _normalize_cchn_key(val: Any) -> str:
+    """Chuẩn hóa mã CCHN để so khớp không phân biệt hoa thường và đồng nhất 'Ð' (U+00D0) với 'Đ' (U+0110)."""
+    return str(val or "").strip().upper().replace("\u00d0", "Đ").replace("\u0110", "Đ")
 
-    if rk not in seen_idx_map:
-        seen_idx_map[rk] = len(rows_out)
-        rows_out.append(item)
-        return
 
-    existing = rows_out[seen_idx_map[rk]]
-    for fld in (
-        "HO_TEN",
-        "MA_BN",
-        "TEN_DICH_VU",
-        "NGAY_YL",
-        "NGAY_TH_YL",
-        "NGAY_KQ",
-        "NGUOI_THUC_HIEN",
-        "TenPhongBan",
-        "MA_MAY",
-    ):
-        cur_val = str(existing.get(fld) or "").strip()
-        new_val = str(item.get(fld) or "").strip()
-        if not cur_val and new_val:
-            existing[fld] = new_val
+def _split_cchn_tokens(raw_cchn: Any) -> List[str]:
+    """Tách chuỗi nhiều mã CCHN ngăn cách bởi ';', giữ nguyên thứ tự và khử trùng trong cùng 1 chuỗi."""
+    s = str(raw_cchn or "").strip()
+    if not s:
+        return []
+    tokens: List[str] = []
+    seen = set()
+    for part in s.split(";"):
+        tok = part.strip()
+        if not tok:
+            continue
+        key = _normalize_cchn_key(tok)
+        if key not in seen:
+            seen.add(key)
+            tokens.append(tok)
+    return tokens
+
+
+def _expand_cchn_query_variants(tokens: List[str]) -> List[str]:
+    """Sinh biến thể giữ nguyên và hoán đổi 'Ð' (U+00D0) <-> 'Đ' (U+0110) để truy vấn HoChieu an toàn mọi collation."""
+    variants: List[str] = []
+    seen = set()
+    for tok in tokens:
+        for cand in (
+            tok,
+            tok.replace("\u00d0", "\u0110"),
+            tok.replace("\u0110", "\u00d0"),
+        ):
+            if cand and cand not in seen:
+                seen.add(cand)
+                variants.append(cand)
+    return variants
+
+
+def _fetch_staff_map_from_his(
+    his_conn,
+    raw_cchn_values: List[str],
+) -> Dict[str, Tuple[str, str]]:
+    """
+    Truy vấn ánh xạ HoChieu -> (TenNhanVien, TenPhongBan) trên HIS cho danh sách chuỗi CCHN (hỗ trợ ekip nhiều mã ';').
+    Khóa trả về được chuẩn hóa qua _normalize_cchn_key() để tránh lệch 'Ð' (U+00D0) vs 'Đ' (U+0110).
+    """
+    all_tokens: List[str] = []
+    seen_norm = set()
+    for raw_val in raw_cchn_values:
+        for tok in _split_cchn_tokens(raw_val):
+            nk = _normalize_cchn_key(tok)
+            if nk not in seen_norm:
+                seen_norm.add(nk)
+                all_tokens.append(tok)
+
+    query_variants = _expand_cchn_query_variants(all_tokens)
+    staff_map: Dict[str, Tuple[str, str]] = {}
+    if not query_variants:
+        return staff_map
+
+    cur_his = his_conn.cursor()
+    try:
+        try:
+            cur_his.timeout = his_service.SQL_QUERY_TIMEOUT_SECONDS
+        except Exception:
+            pass
+        for i in range(0, len(query_variants), 200):
+            chunk = query_variants[i:i + 200]
+            placeholders = ", ".join(["?"] * len(chunk))
+            sql_staff = f"""
+            SELECT nv.HoChieu, nv.TenNhanVien, pb.TenPhongBan
+            FROM dbo.NhanVien nv WITH (NOLOCK)
+            LEFT JOIN dbo.DM_PhongBan pb WITH (NOLOCK) ON nv.PhongBan_ID = pb.PhongBan_Id
+            WHERE nv.HoChieu IN ({placeholders})
+            """
+            cur_his.execute(sql_staff, tuple(chunk))
+            for sr in cur_his.fetchall():
+                hc = str(sr[0] or "").strip()
+                if not hc:
+                    continue
+                hc_key = _normalize_cchn_key(hc)
+                ten_nv_val = str(sr[1] or "").strip()
+                ten_pb_val = str(sr[2] or "").strip()
+                prev = staff_map.get(hc_key)
+                if prev is None:
+                    staff_map[hc_key] = (ten_nv_val, ten_pb_val)
+                else:
+                    prev_nv, prev_pb = prev
+                    if not prev_pb and ten_pb_val:
+                        staff_map[hc_key] = (ten_nv_val or prev_nv, ten_pb_val)
+                    elif not prev_nv and ten_nv_val:
+                        staff_map[hc_key] = (ten_nv_val, prev_pb)
+    finally:
+        cur_his.close()
+    return staff_map
+
+
+def _resolve_ekip_display(
+    raw_cchn: Any,
+    staff_map: Dict[str, Tuple[str, str]],
+) -> Tuple[str, str]:
+    """
+    Giải mã chuỗi CCHN (1 mã hoặc nhiều mã nối ';') theo Phương án 2:
+    - Người thực hiện: nối tên tất cả thành viên trong ekip bằng '; ' (giữ nguyên mã nếu chưa có trong NhanVien).
+    - Khoa thực hiện: lấy phòng ban của thành viên đầu tiên trong ekip có dữ liệu TenPhongBan.
+    """
+    tokens = _split_cchn_tokens(raw_cchn)
+    if not tokens:
+        return "", ""
+    display_names: List[str] = []
+    khoa_th = ""
+    for tok in tokens:
+        info = staff_map.get(_normalize_cchn_key(tok))
+        if info:
+            ten_nv, ten_pb = info
+            display_names.append(ten_nv or tok)
+            if not khoa_th and ten_pb:
+                khoa_th = ten_pb
+        else:
+            display_names.append(tok)
+    return "; ".join(display_names), khoa_th
 
 
 def parse_ma_may_error_info(maloi: str, motaloi: str) -> Optional[Dict[str, Any]]:
@@ -254,38 +337,49 @@ def _query_split_xml_and_staff(
     unique_lks_only: List[str],
     include_non_empty_ma_may: bool,
     log: Callable[[str], None],
+    his_cfg: Optional[dict] = None,
+    queried_norm_pairs: Optional[set] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Fallback khi XML3_CV130/XML1_CV130 nằm ở CSDL XML riêng (xml_db_config) còn NhanVien/DM_PhongBan nằm ở HIS.
+    Fallback khi XML3_CV130/XML1_CV130 nằm ở CSDL XML riêng (vd: eHospital_ThienHanh_XML)
+    còn NhanVien/DM_PhongBan nằm ở HIS (eHospital_ThienHanh).
+    Giữ nguyên 1-1 mọi dòng từ XML3_CV130 (không gộp theo STT vì ca Nội trú luôn có STT=0).
     """
+    xml_conn = None
+    used_his_get_conn = False
     try:
         from xml_validator_v2.source_adapter import XmlSourceAdapter
         adapter = XmlSourceAdapter()
         xml_conn = adapter.get_connection()
     except Exception as e:
-        log(f"Không thể fallback sang CSDL XML riêng: {e}")
-        return []
+        if his_cfg and his_cfg.get("server") and his_cfg.get("database"):
+            db_name = str(his_cfg.get("database") or "").strip()
+            xml_db = db_name if db_name.upper().endswith("_XML") else f"{db_name}_XML"
+            fallback_cfg = dict(his_cfg)
+            fallback_cfg["database"] = xml_db
+            try:
+                log(f"Kết nối cấu hình XML riêng lỗi ({e}), thử kết nối kế thừa từ HIS sang '{xml_db}'...")
+                xml_conn = his_service.get_conn(fallback_cfg)
+                used_his_get_conn = True
+            except Exception as e2:
+                log(f"Không thể fallback sang CSDL XML riêng ('{xml_db}'): {e2}")
+                return []
+        else:
+            log(f"Không thể fallback sang CSDL XML riêng: {e}")
+            return []
 
     raw_xml_rows: List[Tuple[Any, ...]] = []
-    seen_xml_idx: Dict[tuple, int] = {}
+    q_pairs = queried_norm_pairs or set()
     where_ma_may = "" if include_non_empty_ma_may else "WHERE (x.MA_MAY IS NULL OR LTRIM(RTRIM(x.MA_MAY)) = '')"
-
-    def _add_raw_xml_row(row_tuple: Tuple[Any, ...]):
-        rk = (
-            his_service.chuan_hoa_ma_lk(row_tuple[1]).upper(),
-            str(row_tuple[4] or "").strip(),
-            str(row_tuple[0] or ""),
-            str(row_tuple[6] or ""),
-            str(row_tuple[9] or ""),
-            str(row_tuple[10] or ""),
-        )
-        if rk not in seen_xml_idx:
-            seen_xml_idx[rk] = len(raw_xml_rows)
-            raw_xml_rows.append(row_tuple)
 
     try:
         cur_xml = xml_conn.cursor()
         try:
+            try:
+                cur_xml.timeout = his_service.SQL_QUERY_TIMEOUT_SECONDS
+            except Exception:
+                pass
+
             for i in range(0, len(unique_pairs), 200):
                 chunk = unique_pairs[i:i + 200]
                 vals_sql = ", ".join(["(?, ?)"] * len(chunk))
@@ -308,7 +402,7 @@ def _query_split_xml_and_staff(
                 """
                 cur_xml.execute(sql, params)
                 for r in cur_xml.fetchall():
-                    _add_raw_xml_row(tuple(r))
+                    raw_xml_rows.append(tuple(r))
 
             for i in range(0, len(unique_lks_only), 200):
                 chunk = unique_lks_only[i:i + 200]
@@ -331,53 +425,26 @@ def _query_split_xml_and_staff(
                 """
                 cur_xml.execute(sql, tuple(chunk))
                 for r in cur_xml.fetchall():
-                    _add_raw_xml_row(tuple(r))
+                    rt = tuple(r)
+                    row_lk = his_service.chuan_hoa_ma_lk(rt[1]).upper()
+                    row_dv = str(rt[4] or "").strip()
+                    if (row_lk, row_dv) not in q_pairs:
+                        raw_xml_rows.append(rt)
         finally:
             cur_xml.close()
     finally:
         xml_conn.close()
+        if used_his_get_conn:
+            his_service.discard_conn(xml_conn)
 
-    ho_chieu_list = list(dict.fromkeys(
-        str(r[9] or "").strip() for r in raw_xml_rows if str(r[9] or "").strip()
-    ))
-    staff_map: Dict[str, Tuple[str, str]] = {}
-    if ho_chieu_list:
-        cur_his = his_conn.cursor()
-        try:
-            for i in range(0, len(ho_chieu_list), 200):
-                chunk = ho_chieu_list[i:i + 200]
-                placeholders = ", ".join(["?"] * len(chunk))
-                sql_staff = f"""
-                SELECT nv.HoChieu, nv.TenNhanVien, pb.TenPhongBan
-                FROM dbo.NhanVien nv WITH (NOLOCK)
-                LEFT JOIN dbo.DM_PhongBan pb WITH (NOLOCK) ON nv.PhongBan_ID = pb.PhongBan_Id
-                WHERE nv.HoChieu IN ({placeholders})
-                """
-                cur_his.execute(sql_staff, tuple(chunk))
-                for sr in cur_his.fetchall():
-                    hc = str(sr[0] or "").strip()
-                    if hc:
-                        hc_key = hc.upper()
-                        ten_nv_val = str(sr[1] or "").strip()
-                        ten_pb_val = str(sr[2] or "").strip()
-                        prev = staff_map.get(hc_key)
-                        if prev is None:
-                            staff_map[hc_key] = (ten_nv_val, ten_pb_val)
-                        else:
-                            staff_map[hc_key] = (
-                                prev[0] or ten_nv_val,
-                                prev[1] or ten_pb_val,
-                            )
-        finally:
-            cur_his.close()
+    raw_cchn_values = [str(r[9] or "").strip() for r in raw_xml_rows if str(r[9] or "").strip()]
+    staff_map = _fetch_staff_map_from_his(his_conn, raw_cchn_values)
 
     out_rows: List[Dict[str, Any]] = []
-    seen_out_idx: Dict[tuple, int] = {}
     for r in raw_xml_rows:
-        hc = str(r[9] or "").strip()
-        ten_nv, ten_pb = staff_map.get(hc.upper(), (hc, ""))
-        combined_tuple = (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], ten_nv, ten_pb, r[10])
-        _merge_lookup_row(out_rows, seen_out_idx, _row_dict_from_raw(combined_tuple))
+        ten_nv_joined, ten_pb = _resolve_ekip_display(r[9], staff_map)
+        combined_tuple = (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], ten_nv_joined, ten_pb, r[10])
+        out_rows.append(_row_dict_from_raw(combined_tuple))
     return out_rows
 
 
@@ -385,15 +452,17 @@ def query_ma_may_details_from_his(
     cfg_dict: dict,
     ma_lk_dv_pairs: List[Tuple[str, str]],
     ma_lk_only_list: Optional[List[str]] = None,
-    include_non_empty_ma_may: bool = True,
+    include_non_empty_ma_may: bool = False,
     log_callback: Optional[Callable[[str], None]] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Truy vấn chi tiết dịch vụ & người thực hiện/khoa thực hiện từ XML3_CV130 trên SQL Server HIS (Read-Only).
-    XML3_CV130 lưu ca cấp cứu dạng _CC nên truy vấn cả biến thể _CC và /CC fallback;
-    kết quả trả về được _row_dict_from_raw() chuẩn hóa về /CC để khớp Record.ma_lk.
-    Dùng OUTER APPLY TOP 1 và _merge_lookup_row để chống nhân bản dòng từ XML1_CV130/NhanVien.
-    Fallback sang CSDL XML nếu HIS không chứa bảng XML3_CV130.
+    Truy vấn chi tiết dịch vụ & người thực hiện/khoa thực hiện từ XML3_CV130 trên SQL Server (Read-Only).
+    - Mặc định lọc cứng WHERE (x.MA_MAY IS NULL OR LTRIM(RTRIM(x.MA_MAY)) = '') cho nghiệp vụ lỗi thiếu mã máy.
+    - XML3_CV130 lưu ca cấp cứu dạng _CC nên truy vấn cả biến thể _CC và /CC fallback;
+      kết quả trả về được _row_dict_from_raw() chuẩn hóa về /CC để khớp Record.ma_lk.
+    - Dùng OUTER APPLY TOP 1 chống nhân bản JOIN nhưng giữ nguyên 1-1 mọi dòng XML3_CV130
+      (tuyệt đối không gộp theo STT vì ca Nội trú luôn có STT=0).
+    - Tự động tách ekip nhiều CCHN ngăn cách bởi ';' (chuẩn hóa 'Ð' U+00D0 <-> 'Đ' U+0110) và fallback sang CSDL XML.
     """
     def log(msg: str):
         if log_callback:
@@ -415,6 +484,11 @@ def query_ma_may_details_from_his(
                 seen_pairs.add((xml_lk, dv_clean))
                 unique_pairs.append((xml_lk, dv_clean))
 
+    queried_norm_pairs = {
+        (his_service.chuan_hoa_ma_lk(lk).upper(), dv)
+        for lk, dv in unique_pairs
+    }
+
     unique_lks_only: List[str] = []
     seen_lks = set()
     for lk in (ma_lk_only_list or []):
@@ -428,7 +502,6 @@ def query_ma_may_details_from_his(
 
     conn = his_service.get_conn(cfg_dict)
     rows_out: List[Dict[str, Any]] = []
-    seen_idx_map: Dict[tuple, int] = {}
     where_ma_may = "" if include_non_empty_ma_may else "WHERE (x.MA_MAY IS NULL OR LTRIM(RTRIM(x.MA_MAY)) = '')"
 
     try:
@@ -478,8 +551,7 @@ def query_ma_may_details_from_his(
                 """
                 cur.execute(sql, params)
                 for r in cur.fetchall():
-                    item = _row_dict_from_raw(tuple(r))
-                    _merge_lookup_row(rows_out, seen_idx_map, item)
+                    rows_out.append(_row_dict_from_raw(tuple(r)))
 
             for i in range(0, len(unique_lks_only), 200):
                 chunk = unique_lks_only[i:i + 200]
@@ -519,14 +591,46 @@ def query_ma_may_details_from_his(
                 cur.execute(sql_lk_only, tuple(chunk))
                 for r in cur.fetchall():
                     item = _row_dict_from_raw(tuple(r))
-                    _merge_lookup_row(rows_out, seen_idx_map, item)
+                    if (item["MA_LK"], item["MA_DICH_VU"]) not in queried_norm_pairs:
+                        rows_out.append(item)
+
+            # Bổ sung giải mã ekip nhiều CCHN (ngăn cách ';') hoặc lệch ký tự 'Ð'/'Đ' khi chạy nhánh 1 DB
+            rows_needing_ekip = [
+                r for r in rows_out
+                if (";" in (r.get("NGUOI_THUC_HIEN") or ""))
+                or (
+                    (r.get("NGUOI_THUC_HIEN") or "")
+                    and not (r.get("TenPhongBan") or "")
+                    and ("/" in r["NGUOI_THUC_HIEN"] or "-" in r["NGUOI_THUC_HIEN"])
+                )
+            ]
+            if rows_needing_ekip:
+                try:
+                    staff_map = _fetch_staff_map_from_his(
+                        conn, [r["NGUOI_THUC_HIEN"] for r in rows_needing_ekip]
+                    )
+                    if staff_map:
+                        for r in rows_needing_ekip:
+                            ten_nv_joined, ten_pb = _resolve_ekip_display(r["NGUOI_THUC_HIEN"], staff_map)
+                            if ten_nv_joined:
+                                r["NGUOI_THUC_HIEN"] = ten_nv_joined
+                            if ten_pb:
+                                r["TenPhongBan"] = ten_pb
+                except Exception as ekip_err:
+                    log(f"Không thể tra cứu bổ sung ekip nhiều CCHN: {ekip_err}")
 
         except Exception as err:
             err_msg = str(err)
             if "Invalid object name" in err_msg and "XML3_CV130" in err_msg:
                 log("CSDL HIS không chứa XML3_CV130, chuyển sang truy vấn chéo từ cấu hình CSDL XML...")
                 rows_out = _query_split_xml_and_staff(
-                    conn, unique_pairs, unique_lks_only, include_non_empty_ma_may, log
+                    conn,
+                    unique_pairs,
+                    unique_lks_only,
+                    include_non_empty_ma_may,
+                    log,
+                    his_cfg=cfg_dict,
+                    queried_norm_pairs=queried_norm_pairs,
                 )
             else:
                 raise
@@ -545,9 +649,11 @@ def match_lookup_rows_to_records(
     already_assigned_records: Optional[List[Record]] = None,
 ) -> List[Record]:
     """
-    Khớp 1-1 chặt chẽ danh sách kết quả tra cứu từ XML3_CV130 vào từng bản ghi Record:
-    - Tầng 1: Khớp chính xác theo (MA_LK, MA_DICH_VU, STT); chỉ dùng (MA_LK, STT) khi không biết MA_DICH_VU.
-    - Tầng 2: Fallback theo thứ tự thời gian NGAY_YL + STT của (MA_LK, MA_DICH_VU) (COUNTIFS + INDEX/MATCH).
+    Khớp 1-1 chặt chẽ danh sách kết quả tra cứu từ XML3_CV130 vào từng bản ghi Record theo nguyên lý COUNTIFS:
+    - 'Chi tiết thứ N' trên Cổng BHYT không trùng với x.STT (ca Nội trú luôn có STT=0 trong XML3_CV130),
+      vì vậy khớp tuần tự 1-1 theo thứ tự thời gian (NGAY_YL, NGAY_TH_YL, NGAY_KQ, STT) trong từng cặp (MA_LK, MA_DICH_VU).
+    - Lỗi thiếu MA_MAY TUYỆT ĐỐI chỉ khớp dòng có MA_MAY rỗng, không bao giờ bốc dòng đã có MA_MAY hợp lệ.
+    - Bản ghi không có MA_DICH_VU: chỉ tra theo (MA_LK, STT) khi STT > 0, không ghép bừa theo MA_LK.
     - Nếu truyền already_assigned_records, giữ chỗ trước cho các dòng SQL đã gắn để tránh gán trùng 1 dòng cho nhiều record.
     Trả về danh sách các bản ghi Record đã được cập nhật.
     """
@@ -560,48 +666,42 @@ def match_lookup_rows_to_records(
             his_service.chuan_hoa_ma_lk(x.get("MA_LK")).upper(),
             str(x.get("MA_DICH_VU") or "").strip(),
             _xml_datetime_sort_key(x.get("NGAY_YL")),
+            _xml_datetime_sort_key(x.get("NGAY_TH_YL")),
+            _xml_datetime_sort_key(x.get("NGAY_KQ")),
             int(x.get("STT") or 0),
         ),
     )
 
     used_indices = set()
-    by_lk_dv_stt: Dict[Tuple[str, str, int], List[int]] = {}
     by_lk_stt: Dict[Tuple[str, int], List[int]] = {}
     by_lk_dv: Dict[Tuple[str, str], List[int]] = {}
-    by_lk: Dict[str, List[int]] = {}
 
     for idx, row in enumerate(sorted_rows):
         lk = his_service.chuan_hoa_ma_lk(row.get("MA_LK")).upper()
         dv = str(row.get("MA_DICH_VU") or "").strip()
         stt = row.get("STT")
-        if lk:
-            by_lk.setdefault(lk, []).append(idx)
         if lk and dv:
             by_lk_dv.setdefault((lk, dv), []).append(idx)
-        if lk and stt is not None:
+        if lk and stt is not None and int(stt) > 0:
             by_lk_stt.setdefault((lk, int(stt)), []).append(idx)
-            if dv:
-                by_lk_dv_stt.setdefault((lk, dv, int(stt)), []).append(idx)
 
     def _pick_unused(
         candidates: List[int],
         is_format_err: bool,
-        allow_opposite_ma_may_fallback: bool = True,
     ) -> Optional[int]:
         if is_format_err:
             # Lỗi sai định dạng/danh mục: ưu tiên dòng có sẵn MA_MAY trên XML
             for c_idx in candidates:
                 if c_idx not in used_indices and not _is_empty_ma_may(sorted_rows[c_idx].get("MA_MAY")):
                     return c_idx
-        else:
-            # Lỗi thiếu mã máy: ưu tiên tuyệt đối dòng có MA_MAY rỗng
-            for c_idx in candidates:
-                if c_idx not in used_indices and _is_empty_ma_may(sorted_rows[c_idx].get("MA_MAY")):
-                    return c_idx
-        if allow_opposite_ma_may_fallback:
             for c_idx in candidates:
                 if c_idx not in used_indices:
                     return c_idx
+            return None
+        # Lỗi thiếu mã máy: TUYỆT ĐỐI chỉ chọn dòng có MA_MAY rỗng
+        for c_idx in candidates:
+            if c_idx not in used_indices and _is_empty_ma_may(sorted_rows[c_idx].get("MA_MAY")):
+                return c_idx
         return None
 
     # Giữ chỗ 1-1 cho các bản ghi đã tra cứu từ trước (khi force_refresh=False) để tránh bốc lại dòng SQL cũ
@@ -615,16 +715,14 @@ def match_lookup_rows_to_records(
         p_fmt = prev_info["is_format_error"]
 
         pool = (
-            by_lk_dv_stt.get((p_lk, p_dv, p_stt), [])
-            if (p_lk and p_dv and p_stt is not None)
-            else by_lk_dv.get((p_lk, p_dv), [])
+            by_lk_dv.get((p_lk, p_dv), [])
             if (p_lk and p_dv)
             else by_lk_stt.get((p_lk, p_stt), [])
-            if (p_lk and p_stt is not None)
-            else by_lk.get(p_lk, [])
+            if (p_lk and p_stt is not None and p_stt > 0)
+            else []
         )
-        if not pool and p_lk and p_dv:
-            pool = by_lk_dv.get((p_lk, p_dv), [])
+        if not pool:
+            continue
 
         p_ngay_yl = str(getattr(prev_rec, "ngay_yl", "") or "").strip()
         p_ten_dv = str(getattr(prev_rec, "ten_dich_vu", "") or "").strip()
@@ -646,7 +744,7 @@ def match_lookup_rows_to_records(
                 break
 
         if matched_prev_idx is None:
-            matched_prev_idx = _pick_unused(pool, p_fmt, allow_opposite_ma_may_fallback=True)
+            matched_prev_idx = _pick_unused(pool, p_fmt)
         if matched_prev_idx is not None:
             used_indices.add(matched_prev_idx)
 
@@ -659,11 +757,10 @@ def match_lookup_rows_to_records(
         dv = info["ma_dich_vu"] or str(getattr(rec, "ma_dich_vu", "") or "").strip()
         parsed_recs.append((rec, lk, dv, info["stt"], info["is_format_error"]))
 
-    # Ưu tiên khớp các dòng có STT trước, sau đó theo MA_LK, MA_DICH_VU, id
-    parsed_recs.sort(key=lambda x: (0 if x[3] is not None else 1, x[1], x[2], x[3] or 0, getattr(x[0], "id", 0) or 0))
+    # Sắp xếp ổn định theo (MA_LK, MA_DICH_VU, thứ tự 'Chi tiết thứ N' nếu có, id)
+    parsed_recs.sort(key=lambda x: (x[1], x[2], 0 if x[3] is not None else 1, x[3] or 0, getattr(x[0], "id", 0) or 0))
 
     updated_records: List[Record] = []
-    matched_rec_indices = set()
 
     def _assign_match(rec: Record, dv: str, picked_idx: int) -> None:
         used_indices.add(picked_idx)
@@ -678,38 +775,18 @@ def match_lookup_rows_to_records(
         rec.ma_may = row.get("MA_MAY") or ""
         updated_records.append(rec)
 
-    # Pass 1 (Tầng 1): Khớp chính xác theo STT trên toàn bộ danh sách trước để fallback không cướp mất STT đúng của dòng khác
-    for idx_rec, (rec, lk, dv, stt, is_fmt_err) in enumerate(parsed_recs):
-        if stt is None:
-            continue
-        picked_idx = None
+    # Khớp tuần tự 1-1 (COUNTIFS) trong phạm vi từng cặp (MA_LK, MA_DICH_VU)
+    for rec, lk, dv, stt, is_fmt_err in parsed_recs:
         if dv:
-            picked_idx = _pick_unused(by_lk_dv_stt.get((lk, dv, stt), []), is_fmt_err)
+            candidates = by_lk_dv.get((lk, dv), [])
+        elif stt is not None and stt > 0:
+            candidates = by_lk_stt.get((lk, stt), [])
         else:
-            picked_idx = _pick_unused(by_lk_stt.get((lk, stt), []), is_fmt_err)
-        if picked_idx is not None:
-            matched_rec_indices.add(idx_rec)
-            _assign_match(rec, dv, picked_idx)
-
-    # Pass 2 (Tầng 2): Fallback theo thứ tự thời gian (COUNTIFS) trong phạm vi đúng cặp (MA_LK, MA_DICH_VU).
-    # Khắc phục trường hợp ca Nội trú có 'Chi tiết thứ N' bị lệch với cột x.STT trong dbo.XML3_CV130.
-    # - Bản ghi không có MA_DICH_VU: bỏ qua (không ghép bừa theo MA_LK).
-    # - Lỗi thiếu MA_MAY: nếu cặp (MA_LK, MA_DICH_VU) có ít nhất 1 dòng MA_MAY rỗng thì chỉ khớp dòng rỗng,
-    #   không cướp dòng đã có MA_MAY hợp lệ; chỉ fallback sang dòng có MA_MAY khi khoa đã điền hết trên HIS.
-    for idx_rec, (rec, lk, dv, stt, is_fmt_err) in enumerate(parsed_recs):
-        if idx_rec in matched_rec_indices or not dv:
             continue
-        candidates = by_lk_dv.get((lk, dv), [])
         if not candidates:
             continue
-        if not is_fmt_err:
-            has_any_empty_ma_may = any(_is_empty_ma_may(sorted_rows[i].get("MA_MAY")) for i in candidates)
-            allow_fallback = not has_any_empty_ma_may
-        else:
-            allow_fallback = True
-        picked_idx = _pick_unused(candidates, is_fmt_err, allow_opposite_ma_may_fallback=allow_fallback)
+        picked_idx = _pick_unused(candidates, is_fmt_err)
         if picked_idx is not None:
-            matched_rec_indices.add(idx_rec)
             _assign_match(rec, dv, picked_idx)
 
     return updated_records
@@ -807,11 +884,18 @@ def enrich_ma_may_records(
             if had_value:
                 cleared_records.append(rec)
 
+    need_non_empty = False
+    for _rec_check in (target_records + already_assigned_records):
+        _info_check = parse_ma_may_error_info(_rec_check.maloi, _rec_check.motaloi)
+        if _info_check and _info_check["is_format_error"]:
+            need_non_empty = True
+            break
+
     lookup_rows = query_ma_may_details_from_his(
         cfg_dict,
         ma_lk_dv_pairs=pairs,
         ma_lk_only_list=lks_only,
-        include_non_empty_ma_may=True,
+        include_non_empty_ma_may=need_non_empty,
         log_callback=log,
     )
     updated_records = match_lookup_rows_to_records(
@@ -1037,6 +1121,7 @@ def write_loi_4sheet_excel(
             tc_key = (
                 ma_lk.upper(),
                 ma_dv_val,
+                motaloi,
                 ten_dv,
                 ngay_yl,
                 ngay_th_yl,

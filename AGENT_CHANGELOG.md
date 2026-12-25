@@ -56,6 +56,39 @@ Nguyên tắc:
 
 ## Nhật ký thay đổi
 
+## 2026-12-25 09:35 - Antigravity (Sửa Dứt Điểm Tra Cứu Mã Máy Nội Trú `STT = 0`, Lọc Cứng `MA_MAY` Rỗng & Giải Mã Ekip Nhiều CCHN)
+
+### Mục tiêu
+- Xử lý triệt để tình trạng tra cứu Mã máy (`MA_MAY`) trên dữ liệu thực tế `eHospital_ThienHanh` + `eHospital_ThienHanh_XML`: ca thiếu mã máy lại bị lấy ra dòng đã có `MA_MAY`, ca Nội trú bị thiếu/mất dòng, và các ca phẫu thuật/thủ thuật có nhiều mã CCHN bị `NULL` người thực hiện & khoa thực hiện.
+
+### Nguyên nhân gốc rễ (đã kiểm chứng trên SSMS)
+1. **Ca Nội trú trong `eHospital_ThienHanh_XML.dbo.XML3_CV130` luôn lưu `STT = 0`:** Hàm `_merge_lookup_row()` cũ gộp theo `(MA_LK, MA_DICH_VU, STT)` (`0 is not None == True`) và chép đè `MA_MAY` khác rỗng lên dòng rỗng -> vừa mất dòng trùng `STT = 0`, vừa biến dòng thiếu thành có mã máy.
+2. **SQL thiếu điều kiện lọc `MA_MAY` rỗng:** `enrich_ma_may_records()` truyền cứng `include_non_empty_ma_may=True`, kéo thừa các dòng đã có `MA_MAY` (ví dụ `TN.2612.0046833` dòng `09:06` có `XQ.3[tumua].10099070114`).
+3. **Ekip nhiều CCHN & lệch mã chữ `Ð`/`Đ`:** `x.NGUOI_THUC_HIEN` của các ca PT/TT chứa 3–7 mã CCHN nối bằng `;` với ký tự `Ð` (`U+00D0` Windows-1258) khác với `Đ` (`U+0110` Unicode) trong `NhanVien.HoChieu`, khiến join trực tiếp trả `NULL` cả `TenNhanVien` và `TenPhongBan`.
+4. **`Chi tiết thứ 1` trên Cổng BHYT không khớp `x.STT` của `XML3_CV130`:** Ca Nội trú báo `Chi tiết thứ 1` nhưng `x.STT = 0`.
+
+### Thay đổi
+- `web_app/services/ma_may_lookup_service.py`:
+  - Gỡ bỏ `_merge_lookup_row()` (giữ nguyên 1-1 mọi dòng từ `XML3_CV130`, không gộp theo `STT = 0` và không chép đè `MA_MAY`).
+  - Đặt mặc định `include_non_empty_ma_may=False` trong `query_ma_may_details_from_his()`; trong `enrich_ma_may_records()` chỉ đặt `True` khi thực sự tồn tại bản ghi `is_format_error=True` -> nghiệp vụ lỗi thiếu mã máy luôn gắn cứng `WHERE (x.MA_MAY IS NULL OR LTRIM(RTRIM(x.MA_MAY)) = '')` ở cả nhánh 1 DB và nhánh tách 2 DB.
+  - Bổ sung `_normalize_cchn_key()`, `_split_cchn_tokens()`, `_expand_cchn_query_variants()`, `_fetch_staff_map_from_his()` và `_resolve_ekip_display()` (theo **Phương án 2**): nối tên tất cả thành viên ekip bằng `"; "` (giữ nguyên mã nếu chưa có trong `NhanVien`), `Khoa thực hiện` lấy phòng ban của thành viên đầu tiên có `TenPhongBan`, và chuẩn hóa `Ð` (`U+00D0`) ↔ `Đ` (`U+0110`).
+  - Nhánh tách 2 DB `_query_split_xml_and_staff()` hỗ trợ fallback kết nối kế thừa `{database}_XML` từ cấu hình HIS nếu `xml_db_config.json` chưa cấu hình riêng. Chống lặp giữa `unique_pairs` và `unique_lks_only` bằng `queried_norm_pairs`.
+  - Chuẩn hóa `match_lookup_rows_to_records()` về `COUNTIFS` tuần tự 1-1 theo `(NGAY_YL, NGAY_TH_YL, NGAY_KQ, STT)` trong từng cặp `(MA_LK, MA_DICH_VU)`; chỉ dùng `by_lk_stt` khi thiếu `MA_DICH_VU` và `STT > 0`; lỗi thiếu `MA_MAY` tuyệt đối không fallback sang dòng có `MA_MAY` khác rỗng.
+  - Trong `write_loi_4sheet_excel()`, bổ sung `motaloi` vào `tc_key` để sheet `'Tra cứu'` khớp 1-1 với sheet `'Lỗi chung'` (đã qua `deduplicate_loi_records`).
+- `tests/test_safety_and_regression.py`:
+  - Cập nhật `test_ma_may_lookup_no_dup_no_miss_and_strict_1to1()` kiểm chứng `WHERE MA_MAY` rỗng mặc định và giữ nguyên 2 dòng `STT = 0`.
+  - Bổ sung `test_inpatient_stt_zero_and_multi_cchn_ekip_lookup()` kiểm chứng mô phỏng tách 2 DB (`eHospital_ThienHanh` + `eHospital_ThienHanh_XML`), ekip nhiều CCHN chữ `Ð`/`Đ` theo Phương án 2, xuất 4 sheet giữ đủ 2 dòng `STT = 0`, và cấm chọn dòng `MA_MAY='XQ.3[tumua].10099070114'` cho lỗi thiếu mã máy.
+- Đồng bộ tài liệu: `Project.md`, `INSTALL_WEB.md`, `xml_validation_tool_spec.md`.
+
+### Nghiệp vụ ảnh hưởng
+- Tra cứu Mã máy (`MA_MAY`) trên Tab 3 và xuất Excel 4 sheet (`Lỗi chung`, `Tra cứu`). Không thay đổi `Record.status` hoặc dữ liệu HIS (vẫn 100% Read-Only).
+
+### Kiểm tra
+- `py_compile`, `tests/test_safety_and_regression.py`, `tests/test_xml_v2.py`, `tests/test_validation_integration.py` (sẽ chạy ở bước xác minh cuối).
+
+### Lưu ý cho phiên sau
+- Sau khi triển khai/cập nhật mã nguồn trên máy chủ LAN, cần bấm **Dừng Server -> Khởi động Server** trên `LaunchWebBHYT` để tiến trình `uvicorn` nạp code mới (tự động reload đang tắt).
+
 ## 2026-12-21 09:26 - Antigravity (Khôi Phục Tra Cứu Mã Máy Cho Ca Nội Trú Bị Lệch `x.STT` Trong `XML3_CV130`)
 
 ### Mục tiêu

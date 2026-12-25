@@ -1241,7 +1241,8 @@ def test_ma_may_lookup_no_dup_no_miss_and_strict_1to1():
     Xác thực bản vá tra cứu Mã máy:
     1. parse_ma_may_error_info làm sạch dấu chấm cuối (01.0281.1510.), hỗ trợ 'Dịch vụ kỹ thuật', 'Mã dịch vụ',
        và nhận diện is_format_error=True cho lỗi 'chưa có trong danh mục' / 'không hợp lệ'.
-    2. query_ma_may_details_from_his sử dụng OUTER APPLY TOP 1 và _merge_lookup_row để ưu tiên dòng có TenPhongBan, không nhân bản.
+    2. query_ma_may_details_from_his mặc định lọc cứng WHERE (x.MA_MAY IS NULL OR LTRIM(RTRIM(x.MA_MAY)) = ''),
+       sử dụng OUTER APPLY TOP 1 và KHÔNG gộp mất các dòng trùng STT (đặc biệt ca Nội trú STT=0).
     3. match_lookup_rows_to_records:
        - Không fallback sang by_lk_stt khi đã biết MA_DICH_VU (tránh ghép nhầm dịch vụ khác).
        - Sắp xếp đúng thứ tự thời gian qua mốc tháng (28/11/2026 trước 02/12/2026).
@@ -1281,7 +1282,7 @@ def test_ma_may_lookup_no_dup_no_miss_and_strict_1to1():
         "ma_dich_vu": "", "stt": 2, "is_format_error": False
     }
 
-    # 2. Query chống nhân bản + ưu tiên dòng có TenPhongBan
+    # 2. Query mặc định lọc MA_MAY rỗng + OUTER APPLY chống nhân bản JOIN + giữ nguyên 1-1 mọi dòng trùng STT=0
     executed_sqls = []
 
     class FakeCursor:
@@ -1292,8 +1293,8 @@ def test_ma_may_lookup_no_dup_no_miss_and_strict_1to1():
         def execute(self, sql, params):
             executed_sqls.append(sql)
             self._rows = [
-                (8, "26.060001", "BN TEST", "260001", "01.0281.1510", "Đường máu", "202611281000", "202611281005", "202611281010", "BS A", "", ""),
-                (8, "26.060001", "BN TEST", "260001", "01.0281.1510", "Đường máu", "202611281000", "202611281005", "202611281010", "BS A", "Khoa XN", ""),
+                (0, "26.060001", "BN TEST", "260001", "01.0281.1510", "Đường máu lần 1", "202611281000", "202611281005", "202611281010", "BS A", "Khoa XN", ""),
+                (0, "26.060001", "BN TEST", "260001", "01.0281.1510", "Đường máu lần 2", "202611281400", "202611281405", "202611281410", "BS B", "Khoa Nội", ""),
             ]
 
         def fetchall(self):
@@ -1320,8 +1321,10 @@ def test_ma_may_lookup_no_dup_no_miss_and_strict_1to1():
         )
         assert len(executed_sqls) == 1
         assert "OUTER APPLY" in executed_sqls[0]
-        assert len(rows) == 1
+        assert "WHERE (x.MA_MAY IS NULL OR LTRIM(RTRIM(x.MA_MAY)) = '')" in executed_sqls[0]
+        assert len(rows) == 2, f"Không được gộp mất 2 dòng Nội trú cùng STT=0, thực tế: {len(rows)}"
         assert rows[0]["TenPhongBan"] == "Khoa XN"
+        assert rows[1]["TenPhongBan"] == "Khoa Nội"
     finally:
         his_service.get_conn = orig_get_conn
         his_service.discard_conn = orig_discard_conn
@@ -1629,6 +1632,224 @@ def test_launcher_autostart_xml_and_pythonw_safety():
             assert res_content.startswith("OK:"), f"pythonw.exe thất bại: {res_content}"
 
 
+def test_inpatient_stt_zero_and_multi_cchn_ekip_lookup():
+    """
+    Kiểm chứng thực tế từ dữ liệu bệnh viện (eHospital_ThienHanh + eHospital_ThienHanh_XML):
+    1. Ca Nội trú 26.055817 tách 2 DB (HIS báo Invalid object name 'dbo.XML3_CV130'):
+       - XML3_CV130 lưu STT=0, MOTALOI ghi 'Chi tiết thứ 1'.
+       - NGUOI_THUC_HIEN gồm nhiều CCHN nối ';' với ký tự 'Ð' (U+00D0), trong khi NhanVien.HoChieu lưu 'Đ' (U+0110).
+       - Theo Phương án 2: Người thực hiện nối tên tất cả thành viên ekip bằng '; ',
+         Khoa thực hiện lấy phòng ban của thành viên đầu tiên có TenPhongBan.
+    2. Ca Nội trú có 2 lỗi thiếu mã máy cùng (MA_LK, MA_DICH_VU) đều có STT=0 trong XML3_CV130:
+       - Cả 2 dòng được giữ nguyên 1-1 theo thứ tự thời gian NGAY_YL, không bị gộp mất dòng thứ 2.
+       - Xuất Excel 4 sheet giữ đủ 2 dòng ở cả 'Lỗi chung' và 'Tra cứu'.
+    3. Ca có 1 dòng trống MA_MAY và 1 dòng đã có MA_MAY='XQ.3[tumua].10099070114':
+       - enrich_ma_may_records() sinh SQL có WHERE (x.MA_MAY IS NULL OR LTRIM(RTRIM(x.MA_MAY)) = '').
+       - Ngay cả khi match_lookup_rows_to_records nhận cả 2 dòng, lỗi thiếu MA_MAY tuyệt đối không chọn dòng đã có MA_MAY.
+    """
+    import datetime
+    import tempfile
+    import openpyxl
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from models import Base, Record
+    from services import his_service
+    from services.ma_may_lookup_service import (
+        query_ma_may_details_from_his,
+        match_lookup_rows_to_records,
+        enrich_ma_may_records,
+        write_loi_4sheet_excel,
+    )
+    import xml_validator_v2.source_adapter as src_adapter
+
+    xml_sqls = []
+    his_staff_params = []
+
+    class FakeXmlCursor:
+        def __init__(self):
+            self.timeout = 0
+            self._rows = []
+
+        def execute(self, sql, params):
+            xml_sqls.append(sql)
+            self._rows = [
+                # Ca 26.055817: 2 dòng cùng DVKT đều STT=0, ekip nhiều CCHN chữ 'Ð' (U+00D0)
+                (
+                    0, "26.055817", "Nguyễn Như Quỳnh", "26143466",
+                    "13.0124.0688_GT", "Phẫu thuật nội soi buồng tử cung (lần 1)",
+                    "202612201012", "202612201020", "202612201050",
+                    "000810/\u00d0L-CCHN;001160/\u00d0L-GPHN;0004240/\u00d0L-CCHN",
+                    "",
+                ),
+                (
+                    0, "26.055817", "Nguyễn Như Quỳnh", "26143466",
+                    "13.0124.0688_GT", "Phẫu thuật nội soi buồng tử cung (lần 2)",
+                    "202612201412", "202612201420", "202612201450",
+                    "000810/\u00d0L-CCHN;001160/\u00d0L-GPHN",
+                    "",
+                ),
+            ]
+
+        def fetchall(self):
+            return list(self._rows)
+
+        def close(self):
+            pass
+
+    class FakeXmlConn:
+        def cursor(self):
+            return FakeXmlCursor()
+
+        def close(self):
+            pass
+
+    class FakeHisCursor:
+        def __init__(self):
+            self.timeout = 0
+            self._rows = []
+
+        def execute(self, sql, params=()):
+            if "FROM dbo.XML3_CV130" in sql:
+                raise RuntimeError("Invalid object name 'dbo.XML3_CV130'.")
+            if "FROM dbo.NhanVien" in sql:
+                his_staff_params.append(tuple(params))
+                # Bảng NhanVien lưu chữ 'Đ' (U+0110) khác với XML3 lưu 'Ð' (U+00D0)
+                staff_db = [
+                    ("000810/\u0110L-CCHN", "NGUYỄN VĨNH PHÚC", "Khoa Phụ Sản"),
+                    ("001160/\u0110L-GPHN", "TRẦN THỊ B", "Khoa Gây mê hồi sức"),
+                    ("0004240/\u0110L-CCHN", "LÊ VĂN C", "Khoa Phụ Sản"),
+                ]
+                param_set = set(params)
+                self._rows = [row for row in staff_db if row[0] in param_set]
+            else:
+                self._rows = []
+
+        def fetchall(self):
+            return list(self._rows)
+
+        def close(self):
+            pass
+
+    class FakeHisConn:
+        def cursor(self):
+            return FakeHisCursor()
+
+        def close(self):
+            pass
+
+    class FakeAdapter:
+        def get_connection(self):
+            return FakeXmlConn()
+
+    orig_get_conn = his_service.get_conn
+    orig_discard_conn = his_service.discard_conn
+    orig_adapter = src_adapter.XmlSourceAdapter
+    try:
+        his_service.get_conn = lambda cfg: FakeHisConn()
+        his_service.discard_conn = lambda conn: None
+        src_adapter.XmlSourceAdapter = FakeAdapter
+
+        engine = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(bind=engine)
+        SessionMem = sessionmaker(bind=engine)
+        db = SessionMem()
+        try:
+            r1 = Record(
+                ma_lk="26.055817", ho_ten="Nguyễn Như Quỳnh", ma_the="DK2686721315253",
+                ten_khoa="Khoa Phụ Sản", ma_y_te="26143466",
+                ngay_ra_vien=datetime.date(2026, 12, 23), ngay_doi_soat=datetime.date(2026, 12, 25),
+                type_group="LOI", status="PENDING", maloi="XML3",
+                motaloi="Chi tiết thứ 1: DVKT 13.0124.0688_GT thuộc danh mục DANH SÁCH DVKT PHẢI CÓ MÃ MÁY ĐI KÈM",
+            )
+            r2 = Record(
+                ma_lk="26.055817", ho_ten="Nguyễn Như Quỳnh", ma_the="DK2686721315253",
+                ten_khoa="Khoa Phụ Sản", ma_y_te="26143466",
+                ngay_ra_vien=datetime.date(2026, 12, 23), ngay_doi_soat=datetime.date(2026, 12, 25),
+                type_group="LOI", status="PENDING", maloi="XML3",
+                motaloi="Chi tiết thứ 2: DVKT 13.0124.0688_GT thuộc danh mục DANH SÁCH DVKT PHẢI CÓ MÃ MÁY ĐI KÈM",
+            )
+            db.add_all([r1, r2])
+            db.commit()
+
+            res = enrich_ma_may_records(
+                db, {"server": "thsrvsql01", "database": "eHospital_ThienHanh"}, force_refresh=True
+            )
+            assert res["target_count"] == 2
+            assert res["lookup_rows"] == 2
+            assert res["enriched_count"] == 2
+            assert len(xml_sqls) == 1
+            assert "WHERE (x.MA_MAY IS NULL OR LTRIM(RTRIM(x.MA_MAY)) = '')" in xml_sqls[0]
+            assert len(his_staff_params) >= 1
+
+            # Phương án 2: nối tên toàn bộ ekip bằng '; ', Khoa thực hiện lấy phòng ban đầu tiên có dữ liệu
+            assert r1.ngay_yl == "20/12/2026 10:12"
+            assert r1.nguoi_thuc_hien == "NGUYỄN VĨNH PHÚC; TRẦN THỊ B; LÊ VĂN C"
+            assert r1.khoa_thuc_hien == "Khoa Phụ Sản"
+            assert r1.ma_may == ""
+
+            assert r2.ngay_yl == "20/12/2026 14:12"
+            assert r2.nguoi_thuc_hien == "NGUYỄN VĨNH PHÚC; TRẦN THỊ B"
+            assert r2.khoa_thuc_hien == "Khoa Phụ Sản"
+            assert r2.ma_may == ""
+
+            with tempfile.TemporaryDirectory() as tmpd:
+                out_xlsx = os.path.join(tmpd, "NOITRU_STT0_TEST.xlsx")
+                write_loi_4sheet_excel([r1, r2], out_xlsx)
+                wb = openpyxl.load_workbook(out_xlsx, data_only=False)
+                assert wb["Lỗi chung"].max_row == 3  # header + 2 dòng
+                assert wb["Tra cứu"].max_row == 3    # header + 2 dòng khớp 1-1
+                wb.close()
+        finally:
+            db.close()
+
+        # 3. Ngay cả khi pool có cả dòng trống & dòng đã có MA_MAY='XQ.3[tumua].10099070114',
+        #    lỗi thiếu MA_MAY tuyệt đối không bao giờ chọn dòng đã có MA_MAY.
+        rec_xray_1 = Record(
+            id=1, ma_lk="TN.2612.0046833", ho_ten="La Huỳnh Minh Nhật", ma_the="DT1",
+            ten_khoa="PK Nhi", ngay_ra_vien=datetime.date(2026, 12, 24),
+            type_group="LOI", status="PENDING", maloi="XML3",
+            motaloi="Chi tiết thứ 1: DVKT 18.0125.0028 thuộc danh mục DANH SÁCH DVKT PHẢI CÓ MÃ MÁY ĐI KÈM",
+        )
+        rec_xray_2 = Record(
+            id=2, ma_lk="TN.2612.0046833", ho_ten="La Huỳnh Minh Nhật", ma_the="DT1",
+            ten_khoa="PK Nhi", ngay_ra_vien=datetime.date(2026, 12, 24),
+            type_group="LOI", status="PENDING", maloi="XML3",
+            motaloi="Chi tiết thứ 2: DVKT 18.0125.0028 thuộc danh mục DANH SÁCH DVKT PHẢI CÓ MÃ MÁY ĐI KÈM",
+        )
+        xray_pool = [
+            {
+                "STT": 1, "MA_LK": "TN.2612.0046833", "MA_DICH_VU": "18.0125.0028",
+                "TEN_DICH_VU": "Chụp X-quang bụng (trống mã)", "NGAY_YL": "24/12/2026 08:09",
+                "NGAY_TH_YL": "", "NGAY_KQ": "24/12/2026 08:09",
+                "NGUOI_THUC_HIEN": "LƯƠNG VÂN TIỂU PHƯỢNG", "TenPhongBan": "Khoa Nhi", "MA_MAY": "",
+            },
+            {
+                "STT": 2, "MA_LK": "TN.2612.0046833", "MA_DICH_VU": "18.0125.0028",
+                "TEN_DICH_VU": "Chụp X-quang bụng (đã có mã)", "NGAY_YL": "24/12/2026 09:06",
+                "NGAY_TH_YL": "", "NGAY_KQ": "24/12/2026 09:21",
+                "NGUOI_THUC_HIEN": "TRẦN ĐĂNG HOÀNG", "TenPhongBan": "Khoa Chẩn đoán hình ảnh",
+                "MA_MAY": "XQ.3[tumua].10099070114",
+            },
+        ]
+        matched_xray = match_lookup_rows_to_records([rec_xray_1, rec_xray_2], xray_pool)
+        assert len(matched_xray) == 1
+        assert rec_xray_1.ma_may == "" and rec_xray_1.khoa_thuc_hien == "Khoa Nhi"
+        assert not rec_xray_2.ten_dich_vu, "Không được gán dòng đã có MA_MAY='XQ.3[tumua].10099070114' cho lỗi thiếu mã máy!"
+
+        # 4. Đảm bảo query_ma_may_details_from_his khi chạy trực tiếp với 2 DB cũng sinh WHERE lọc rỗng
+        rows_direct = query_ma_may_details_from_his(
+            {"server": "thsrvsql01", "database": "eHospital_ThienHanh"},
+            ma_lk_dv_pairs=[("26.055817", "13.0124.0688_GT")],
+        )
+        assert len(rows_direct) == 2
+        assert rows_direct[0]["NGUOI_THUC_HIEN"] == "NGUYỄN VĨNH PHÚC; TRẦN THỊ B; LÊ VĂN C"
+        assert rows_direct[0]["TenPhongBan"] == "Khoa Phụ Sản"
+    finally:
+        his_service.get_conn = orig_get_conn
+        his_service.discard_conn = orig_discard_conn
+        src_adapter.XmlSourceAdapter = orig_adapter
+
+
 if __name__ == "__main__":
     test_sql_safety_source_adapter()
     print("test_sql_safety_source_adapter: PASSED")
@@ -1666,6 +1887,8 @@ if __name__ == "__main__":
     print("test_his_readonly_and_tab3_loi_ui_filters: PASSED")
     test_ma_may_lookup_no_dup_no_miss_and_strict_1to1()
     print("test_ma_may_lookup_no_dup_no_miss_and_strict_1to1: PASSED")
+    test_inpatient_stt_zero_and_multi_cchn_ekip_lookup()
+    print("test_inpatient_stt_zero_and_multi_cchn_ekip_lookup: PASSED")
     test_default_reconcile_date_range_yesterday()
     print("test_default_reconcile_date_range_yesterday: PASSED")
     test_launcher_autostart_xml_and_pythonw_safety()
