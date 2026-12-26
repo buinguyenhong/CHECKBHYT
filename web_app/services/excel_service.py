@@ -319,17 +319,51 @@ def load_hosoloichitiet(
         df["MALOI"] = ""
 
     found_mota = None
-    for c in ["MOTALOI", "Mô tả lỗi", "MÔ TẢ LỖI", "MoTaLoi", "Nội dung lỗi"]:
+    for c in ["MOTALOI", "Miêu tả", "MIÊU TẢ", "Mieu ta", "MieuTa", "Mô tả lỗi", "MÔ TẢ LỖI", "MoTaLoi", "Nội dung lỗi"]:
         if c in df.columns:
             found_mota = c
             break
+    if not found_mota:
+        col_map_mota = {str(c).strip().lower(): c for c in df.columns}
+        for c in ["motaloi", "miêu tả", "mieu ta", "mieuta", "mô tả lỗi", "nội dung lỗi"]:
+            if c in col_map_mota:
+                found_mota = col_map_mota[c]
+                break
     if found_mota and found_mota != "MOTALOI":
         df = df.rename(columns={found_mota: "MOTALOI"})
     elif "MOTALOI" not in df.columns:
         df["MOTALOI"] = ""
 
-    df["MALOI"] = df["MALOI"].fillna("")
-    df["MOTALOI"] = df["MOTALOI"].fillna("")
+    def _clean_maloi_val(v) -> str:
+        if v is None or (isinstance(v, float) and pd.isna(v)) or pd.isna(v):
+            return ""
+        s = re.sub(r"\s+", " ", str(v)).strip()
+        if s.lower() in ("nan", "none", "null"):
+            return ""
+        return re.sub(r"\.0$", "", s)
+
+    def _clean_mota_val(v) -> str:
+        if v is None or (isinstance(v, float) and pd.isna(v)) or pd.isna(v):
+            return ""
+        s = re.sub(r"\s+", " ", str(v)).strip()
+        return "" if s.lower() in ("nan", "none", "null") else s
+
+    df["MALOI"] = df["MALOI"].map(_clean_maloi_val)
+    df["MOTALOI"] = df["MOTALOI"].map(_clean_mota_val)
+
+    # Nếu nạp trực tiếp file cảnh báo thô có cột 'Trạng thái HS' chứa 'cảnh báo' -> tự gắn nhãn 'DS cảnh báo'
+    col_tths = None
+    for c in ["Trạng thái HS", "TRẠNG THÁI HS", "TrangThaiHS"]:
+        if c in df.columns:
+            col_tths = c
+            break
+    if col_tths:
+        mask_cb = df[col_tths].fillna("").astype(str).str.lower().str.contains("cảnh báo", na=False)
+        if mask_cb.any():
+            df.loc[mask_cb, "MOTALOI"] = df.loc[mask_cb, "MOTALOI"].map(
+                lambda s: s if s.lower().startswith("ds cảnh báo") else (f"DS cảnh báo: {s}" if s else "DS cảnh báo")
+            )
+
     df["MA_LK"] = df["MA_LK"].apply(chuan_hoa_ma_lk)
     if trusted_keys:
         num_map = build_trusted_numeric_ma_lk_map(trusted_keys)

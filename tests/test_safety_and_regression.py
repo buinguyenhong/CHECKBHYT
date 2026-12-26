@@ -1850,6 +1850,124 @@ def test_inpatient_stt_zero_and_multi_cchn_ekip_lookup():
         src_adapter.XmlSourceAdapter = orig_adapter
 
 
+def test_flow_c_warning_list_normalization_merge_and_no_sql_lookup():
+    """
+    Xác thực luồng xử lý Danh sách 'Hồ sơ cảnh báo - Chưa đề nghị thanh toán' thuộc Luồng C:
+    1. normalize_warning_excel_to_loi_df() đọc chuẩn cấu trúc 22 cột từ Cổng:
+       - Bảo toàn số 0 cuối MA_LK ('26.056230') và chuẩn hóa _CC -> /CC.
+       - Giữ nguyên mã lỗi ('258', '259'), cắt '.0' nếu Excel lưu dạng số.
+       - Làm sạch '\\n' và gắn nhãn 'DS cảnh báo: <Miêu tả>'.
+    2. portal_service.merge_excel_files() gộp chung lỗi QĐ 3176 (không có 'Ngày ra')
+       với STT_9999_DS_CANH_BAO.xlsx (có 'Ngày ra') thành HoSoLoiChiTiet.xlsx sạch sẽ, lọc trùng đúng.
+    3. excel_service.load_hosoloichitiet() đọc được cả file đã chuẩn hóa lẫn file cảnh báo thô có cột 'Miêu tả'.
+    4. ma_may_lookup_service.parse_ma_may_error_info() bỏ qua mã 258 / dòng 'DS cảnh báo' (chốt 3a: không gọi SQL XML3_CV130).
+    5. web_main.validate_reconciliation_files() không chặn nhầm HTTP 400 khi file gộp trộn dòng QĐ 3176 (không Ngày ra)
+       với dòng DS cảnh báo (Ngày ra hôm nay ngoài khoảng Đến ngày = hôm qua).
+    6. Kiểm tra tĩnh checkbox c_taiCanhBao (mặc định checked) và truyền tham số taiCanhBao trên 3 giao diện & API.
+    """
+    import tempfile
+    import openpyxl
+    import pandas as pd
+    import main as web_main
+    from services import excel_service
+    from services.portal_automation import portal_service, normalize_warning_excel_to_loi_df
+    from services.ma_may_lookup_service import parse_ma_may_error_info
+
+    with tempfile.TemporaryDirectory() as tmpd:
+        # 1. Tạo file mẫu DS HS Chưa ĐNTT (22 cột, mã 258/259, Miêu tả có \n, MA_LK có số 0 cuối & _CC)
+        raw_warn_path = os.path.join(tmpd, "raw_warning.xlsx")
+        df_warn_raw = pd.DataFrame([
+            {
+                "STT": 1, "Mã liên kết": "26.056230", "Mã thẻ": "GD4666623430320", "Mã BN": "26181839",
+                "Họ tên": "BN CẢNH BÁO 1", "Ngày ra": "26/12/2026 10:30",
+                "Trạng thái HS": "Hồ sơ cảnh báo", "Trạng thái TT": "Chưa đề nghị thanh toán.",
+                "Mã lỗi": "258.0", "Miêu tả": "Mã máy đang để trống với DVKT có thể trả kết quả sau\n",
+            },
+            {
+                "STT": 2, "Mã liên kết": "26.056231_CC", "Mã thẻ": "TE1626221810617", "Mã BN": "25127767",
+                "Họ tên": "BN CẢNH BÁO 2", "Ngày ra": "26/12/2026 11:00",
+                "Trạng thái HS": "Hồ sơ cảnh báo", "Trạng thái TT": "Chưa đề nghị thanh toán.",
+                "Mã lỗi": "259", "Miêu tả": "Hồ sơ có MA_DOITUONG_KCB sai quy tắc\n",
+            },
+        ])
+        excel_service._write_df_preserving_text_excel(df_warn_raw, raw_warn_path)
+
+        df_norm = normalize_warning_excel_to_loi_df(raw_warn_path)
+        assert len(df_norm) == 2
+        assert list(df_norm["MA_LK"]) == ["26.056230", "26.056231/CC"]
+        assert list(df_norm["MALOI"]) == ["258", "259"]
+        assert df_norm.iloc[0]["MOTALOI"] == "DS cảnh báo: Mã máy đang để trống với DVKT có thể trả kết quả sau"
+        assert df_norm.iloc[1]["MOTALOI"] == "DS cảnh báo: Hồ sơ có MA_DOITUONG_KCB sai quy tắc"
+        assert "\n" not in df_norm.iloc[0]["MOTALOI"]
+        assert list(df_norm["MA_GD"]) == ["DS_CANH_BAO", "DS_CANH_BAO"]
+
+        # 2. Gộp chung với file lỗi QĐ 3176 (không có cột 'Ngày ra')
+        merge_dir = os.path.join(tmpd, "temp_c")
+        os.makedirs(merge_dir, exist_ok=True)
+        df_3176 = pd.DataFrame([
+            {
+                "MA_GD": "HSKCB001", "MALOI": "XML3", "MA_CSKCB": "66232",
+                "MOTALOI": "Chi tiết thứ 1: DVKT 13.0088.0689 thuộc danh mục PHẢI CÓ MÃ MÁY ĐI KÈM",
+                "MA_LK": "26.056117",
+            },
+        ])
+        excel_service._write_df_preserving_text_excel(df_3176, os.path.join(merge_dir, "STT_0001_HSKCB001.xlsx"))
+        excel_service._write_df_preserving_text_excel(df_norm, os.path.join(merge_dir, "STT_9999_DS_CANH_BAO.xlsx"))
+
+        merged_out = os.path.join(tmpd, "HoSoLoiChiTiet.xlsx")
+        summary = portal_service.merge_excel_files(merge_dir, merged_out)
+        assert summary["unique_records"] == 3, f"Phải giữ đủ 1 dòng QĐ 3176 + 2 dòng DS cảnh báo, thực tế: {summary}"
+
+        # 3. load_hosoloichitiet() đọc chuẩn cả file đã gộp lẫn file cảnh báo thô
+        df_loaded_merged = excel_service.load_hosoloichitiet(merged_out)
+        assert len(df_loaded_merged) == 3
+        assert set(df_loaded_merged["MALOI"]) == {"XML3", "258", "259"}
+        assert "26.056230" in set(df_loaded_merged["MA_LK"])
+        assert "26.056231/CC" in set(df_loaded_merged["MA_LK"])
+
+        df_loaded_raw = excel_service.load_hosoloichitiet(raw_warn_path)
+        assert len(df_loaded_raw) == 2
+        assert list(df_loaded_raw["MALOI"]) == ["258", "259"]
+        assert df_loaded_raw.iloc[0]["MOTALOI"] == "DS cảnh báo: Mã máy đang để trống với DVKT có thể trả kết quả sau"
+
+        # 4. Mã 258 / dòng DS cảnh báo KHÔNG được tra cứu SQL XML3_CV130 (chốt 3a)
+        assert parse_ma_may_error_info("258", "DS cảnh báo: Mã máy đang để trống với DVKT có thể trả kết quả sau") is None
+        assert parse_ma_may_error_info("258", "Mã máy đang để trống với DVKT có thể trả kết quả sau") is None
+        assert parse_ma_may_error_info("259", "DS cảnh báo: Hồ sơ có MA_DOITUONG_KCB sai quy tắc") is None
+
+        # 5. validate_reconciliation_files() không chặn nhầm file gộp (QĐ 3176 thiếu Ngày ra + DS cảnh báo có Ngày ra)
+        orig_upload_dir = web_main.UPLOAD_DIR
+        try:
+            web_main.UPLOAD_DIR = tmpd
+            web_main.validate_reconciliation_files("20261201", "20261225", include_errors=True)
+        finally:
+            web_main.UPLOAD_DIR = orig_upload_dir
+
+    # 6. Kiểm tra tĩnh checkbox mặc định bật sẵn (checked) & tham số taiCanhBao trên 3 giao diện + server
+    base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    for tpl_rel in (
+        os.path.join("web_app", "templates", "portal_automation.html"),
+        os.path.join("portal_downloader", "templates", "index.html"),
+    ):
+        with open(os.path.join(base_dir, tpl_rel), "r", encoding="utf-8") as f:
+            src = f.read()
+        assert 'id="c_taiCanhBao" checked' in src, f"Thiếu checkbox c_taiCanhBao mặc định checked trong {tpl_rel}"
+        assert "taiCanhBao: taiCanhBao" in src, f"Thiếu gửi taiCanhBao trong {tpl_rel}"
+
+    with open(os.path.join(base_dir, "web_app", "main.py"), "r", encoding="utf-8") as f:
+        main_src = f.read()
+    assert 'data.get("taiCanhBao", data.get("tai_canh_bao", True))' in main_src
+
+    with open(os.path.join(base_dir, "portal_downloader", "downloader_server.py"), "r", encoding="utf-8") as f:
+        dl_src = f.read()
+    assert 'data.get("taiCanhBao", data.get("tai_canh_bao", True))' in dl_src
+
+    with open(os.path.join(base_dir, "client_runner", "client_agent.py"), "r", encoding="utf-8") as f:
+        ag_src = f.read()
+    assert "self.c_tai_canh_bao = tk.BooleanVar(value=True)" in ag_src
+    assert "tai_canh_bao=use_tai_cb" in ag_src
+
+
 if __name__ == "__main__":
     test_sql_safety_source_adapter()
     print("test_sql_safety_source_adapter: PASSED")
@@ -1889,6 +2007,8 @@ if __name__ == "__main__":
     print("test_ma_may_lookup_no_dup_no_miss_and_strict_1to1: PASSED")
     test_inpatient_stt_zero_and_multi_cchn_ekip_lookup()
     print("test_inpatient_stt_zero_and_multi_cchn_ekip_lookup: PASSED")
+    test_flow_c_warning_list_normalization_merge_and_no_sql_lookup()
+    print("test_flow_c_warning_list_normalization_merge_and_no_sql_lookup: PASSED")
     test_default_reconcile_date_range_yesterday()
     print("test_default_reconcile_date_range_yesterday: PASSED")
     test_launcher_autostart_xml_and_pythonw_safety()

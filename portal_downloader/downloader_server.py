@@ -180,13 +180,20 @@ async def handle_flow_c(data: dict):
     from_stt = int(data.get("fromSTT", 1))
     to_stt = int(data.get("toSTT", 100))
     filter_col5 = str(data.get("filterCol5", "1")).strip()
+    tai_canh_bao = bool(data.get("taiCanhBao", data.get("tai_canh_bao", True)))
+    thang = data.get("thang", None)
+    nam = data.get("nam", None)
     try:
         result = await asyncio.to_thread(
             rpa_service.run_flow_c,
             from_stt,
             to_stt,
             filter_col5,
-            add_log
+            add_log,
+            "",
+            tai_canh_bao,
+            thang,
+            nam,
         )
         result["flow"] = "C"
         return result

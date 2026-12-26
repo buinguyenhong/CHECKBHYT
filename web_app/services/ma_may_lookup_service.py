@@ -208,6 +208,10 @@ def parse_ma_may_error_info(maloi: str, motaloi: str) -> Optional[Dict[str, Any]
     maloi_str = str(maloi or "").strip()
     combined_upper = f"{maloi_str} {mota_str}".upper()
 
+    # Loại trừ các dòng từ Danh sách Hồ sơ cảnh báo (mã 258 không kèm mã DVKT cụ thể -> không tra cứu SQL XML3_CV130)
+    if "DS CẢNH BÁO" in combined_upper:
+        return None
+
     if not any(kw in combined_upper for kw in MA_MAY_ERROR_KEYWORDS):
         return None
 
@@ -225,6 +229,9 @@ def parse_ma_may_error_info(maloi: str, motaloi: str) -> Optional[Dict[str, Any]
                 break
         if ma_dich_vu:
             break
+
+    if maloi_str.upper() == "258" and not ma_dich_vu:
+        return None
 
     m_stt = re.search(r"Chi\s*tiết\s*thứ\s*(\d+)", mota_str, re.IGNORECASE)
     if not m_stt:

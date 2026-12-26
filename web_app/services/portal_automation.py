@@ -278,6 +278,80 @@ def validate_listbh_excel_file(
     return df, n
 
 
+def normalize_warning_excel_to_loi_df(file_source: Union[str, BytesIO, bytes]) -> pd.DataFrame:
+    """
+    Chuẩn hóa file Excel 'Hồ sơ cảnh báo - Chưa đề nghị thanh toán' (DS HS Chưa ĐNTT)
+    về cấu trúc file lỗi chi tiết để gộp chung vào HoSoLoiChiTiet.xlsx:
+    - MA_LK: bảo toàn số 0 cuối, chuẩn hóa _CC -> /CC, loại dòng rỗng.
+    - MALOI: giữ nguyên mã (258, 259...), cắt đuôi '.0' nếu Excel lưu dạng số.
+    - MOTALOI: làm sạch ký tự xuống dòng '\n', gắn nhãn đầu 'DS cảnh báo: <Miêu tả>' (hoặc 'DS cảnh báo' nếu rỗng).
+    - MA_GD: 'DS_CANH_BAO'.
+    """
+    std_cols = ["MA_GD", "MALOI", "MOTALOI", "MA_LK", "Ngày ra", "Tên bệnh nhân", "Mã thẻ"]
+    df = read_excel_preserving_ma_lk_safe(file_source)
+    if df is None or df.empty:
+        return pd.DataFrame(columns=std_cols)
+
+    def _find_col(candidates: List[str]) -> Optional[str]:
+        for c in candidates:
+            if c in df.columns:
+                return c
+        col_map = {str(c).strip().lower(): c for c in df.columns}
+        for c in candidates:
+            if c.lower() in col_map:
+                return col_map[c.lower()]
+        return None
+
+    col_lk = _find_col(["Mã liên kết", "MA_LK", "MÃ LIÊN KẾT", "MÃ_LK", "Ma_LK", "Mã LK", "SO_SERI"])
+    if not col_lk:
+        raise ValueError(
+            f"Tệp Hồ sơ cảnh báo thiếu cột khóa chính 'Mã liên kết' / 'MA_LK'. Các cột hiện có: {list(df.columns)}"
+        )
+
+    col_loi = _find_col(["Mã lỗi", "MALOI", "MÃ LỖI", "MaLoi"])
+    col_mota = _find_col(["Miêu tả", "MIÊU TẢ", "Mieu ta", "MieuTa", "MOTALOI", "Mô tả lỗi", "MÔ TẢ LỖI", "MoTaLoi", "Nội dung lỗi"])
+    col_ngay_ra = _find_col(["Ngày ra", "NGÀY RA", "NgayRa", "NGAY_RA", "Ngày ra viện"])
+    col_ho_ten = _find_col(["Họ tên", "HỌ TÊN", "Tên bệnh nhân", "HO_TEN"])
+    col_ma_the = _find_col(["Mã thẻ", "MÃ THẺ", "MA_THE"])
+
+    def _clean_str(val: Any) -> str:
+        if val is None or (isinstance(val, float) and pd.isna(val)) or pd.isna(val):
+            return ""
+        s = re.sub(r"\s+", " ", str(val)).strip()
+        return "" if s.lower() in ("nan", "none", "null") else s
+
+    def _clean_maloi(val: Any) -> str:
+        s = _clean_str(val)
+        return re.sub(r"\.0$", "", s)
+
+    def _clean_mota(val: Any) -> str:
+        s = _clean_str(val)
+        if not s:
+            return "DS cảnh báo"
+        if s.lower().startswith("ds cảnh báo"):
+            return s
+        return f"DS cảnh báo: {s}"
+
+    out_rows = []
+    for _, row in df.iterrows():
+        lk_val = normalize_ma_lk_cc(row.get(col_lk)).upper()
+        if not lk_val:
+            continue
+        out_rows.append({
+            "MA_GD": "DS_CANH_BAO",
+            "MALOI": _clean_maloi(row.get(col_loi)) if col_loi else "",
+            "MOTALOI": _clean_mota(row.get(col_mota)) if col_mota else "DS cảnh báo",
+            "MA_LK": lk_val,
+            "Ngày ra": _clean_str(row.get(col_ngay_ra)) if col_ngay_ra else "",
+            "Tên bệnh nhân": _clean_str(row.get(col_ho_ten)) if col_ho_ten else "",
+            "Mã thẻ": _clean_str(row.get(col_ma_the)) if col_ma_the else "",
+        })
+
+    if not out_rows:
+        return pd.DataFrame(columns=std_cols)
+    return pd.DataFrame(out_rows, columns=std_cols)
+
+
 def launch_native_browser(playwright_instance, headless: bool = False):
     """
     Khởi chạy Google Chrome hoặc Microsoft Edge có sẵn trên Windows.
@@ -1225,6 +1299,379 @@ class PortalAutomationService:
         }
 
     # =========================================================================
+    # TẢI & CHUẨN HÓA DANH SÁCH HỒ SƠ CẢNH BÁO - CHƯA ĐỀ NGHỊ THANH TOÁN
+    # =========================================================================
+    def _download_warning_list_on_page(
+        self,
+        page,
+        thang: Optional[Union[int, str]] = None,
+        nam: Optional[Union[int, str]] = None,
+        save_dir: Optional[str] = None,
+        log_func: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Sử dụng phiên trình duyệt đang đăng nhập để vào /DanhSachHSKCB/Index,
+        chọn Kỳ quyết toán Tháng/Năm, Trạng thái HS = 'Hồ sơ cảnh báo',
+        Trạng thái TT = 'Chưa đề nghị thanh toán', xuất Excel, chuẩn hóa nhãn
+        'DS cảnh báo' và lưu thành STT_9999_DS_CANH_BAO.xlsx trong save_dir.
+        """
+        def log(msg: str):
+            if log_func:
+                log_func(msg)
+            safe_print(f"[*] [WarningList] {msg}")
+
+        target_month, target_year = resolve_target_month_year(thang=thang, nam=nam)
+        out_dir = save_dir or self.temp_error_dir
+        os.makedirs(out_dir, exist_ok=True)
+        temp_raw_path = os.path.join(self.upload_dir, "temp_hoso_canhbao_raw.xlsx")
+        norm_path = os.path.join(out_dir, "STT_9999_DS_CANH_BAO.xlsx")
+
+        log(f"📌 [Cảnh báo] Điều hướng đến /DanhSachHSKCB/Index (Tháng {target_month}/{target_year} — Hồ sơ cảnh báo / Chưa đề nghị thanh toán)...")
+        target_url = f"{self.base_url.rstrip('/')}/DanhSachHSKCB/Index"
+        try:
+            page.goto(target_url, timeout=90000, wait_until="load")
+        except Exception as e:
+            log(f"Lưu ý điều hướng /DanhSachHSKCB/Index: {e}")
+
+        page.wait_for_selector("#gvDanhSachHoSo, #bt_TimKiem, #btnExport, #cb_TrangThaiTT", timeout=60000)
+        self._wait_for_grid_ready(page, timeout_ms=60000, log_func=log)
+        if self.stop_requested:
+            return {"status": "stopped", "rows": 0, "file_path": None}
+
+        # 1. Chọn Kỳ quyết toán = Tháng, Năm, Tháng
+        period_res = page.evaluate("""({monthStr, yearStr}) => {
+            const out = { time_ok: false, year_ok: false, month_ok: false };
+            try {
+                const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
+                const cbTime = window.cbx_thoigian || (cc ? cc.GetByName('cbx_thoigian') : null);
+                if (cbTime) {
+                    const cnt = typeof cbTime.GetItemCount === 'function' ? cbTime.GetItemCount() : 0;
+                    for (let i = 0; i < cnt; i++) {
+                        const it = cbTime.GetItem(i);
+                        if (it && it.text && it.text.trim().toLowerCase().includes('tháng')) {
+                            cbTime.SetSelectedIndex(i);
+                            if (typeof cbTime.ProcessItemClick === 'function') cbTime.ProcessItemClick(i);
+                            out.time_ok = true;
+                            break;
+                        }
+                    }
+                }
+                const cbNam = window.cbx_nam || (cc ? cc.GetByName('cbx_nam') : null);
+                if (cbNam) {
+                    const cntY = typeof cbNam.GetItemCount === 'function' ? cbNam.GetItemCount() : 0;
+                    for (let i = 0; i < cntY; i++) {
+                        const it = cbNam.GetItem(i);
+                        if (it && (String(it.text).trim() === yearStr || String(it.value).trim() === yearStr)) {
+                            cbNam.SetSelectedIndex(i);
+                            if (typeof cbNam.ProcessItemClick === 'function') cbNam.ProcessItemClick(i);
+                            if (typeof cbNam.HideDropDown === 'function') cbNam.HideDropDown();
+                            out.year_ok = true;
+                            break;
+                        }
+                    }
+                }
+                const cbM = window.cbx_thang || (cc ? cc.GetByName('cbx_thang') : null);
+                if (cbM) {
+                    const cnt = typeof cbM.GetItemCount === 'function' ? cbM.GetItemCount() : 0;
+                    for (let i = 0; i < cnt; i++) {
+                        const it = cbM.GetItem(i);
+                        if (it && (String(it.text).trim() === monthStr || String(it.value).trim() === monthStr)) {
+                            cbM.SetSelectedIndex(i);
+                            if (typeof cbM.ProcessItemClick === 'function') cbM.ProcessItemClick(i);
+                            if (typeof cbM.HideDropDown === 'function') cbM.HideDropDown();
+                            out.month_ok = true;
+                            break;
+                        }
+                    }
+                }
+            } catch (e) {}
+            return out;
+        }""", {"monthStr": target_month, "yearStr": target_year})
+
+        if not (isinstance(period_res, dict) and period_res.get("year_ok")):
+            try:
+                btn_y = page.locator("#cbx_nam_B-1, #cbx_nam_B-1Img").first
+                if btn_y.is_visible(timeout=2000):
+                    btn_y.click(force=True)
+                    time.sleep(0.4)
+                    item_y = page.locator("#cbx_nam_DDD_L_LBT td, .dxeListBoxItem").filter(has_text=re.compile(rf"^{target_year}$")).first
+                    if item_y.is_visible(timeout=2000):
+                        item_y.click(force=True)
+            except Exception as ye:
+                log(f"DOM fallback năm: {ye}")
+
+        if not (isinstance(period_res, dict) and period_res.get("month_ok")):
+            try:
+                btn_m = page.locator("#cbx_thang_B-1, #cbx_thang_B-1Img").first
+                if btn_m.is_visible(timeout=2000):
+                    btn_m.click(force=True)
+                    time.sleep(0.4)
+                    item_m = page.locator("#cbx_thang_DDD_L_LBT td, .dxeListBoxItem").filter(has_text=re.compile(rf"^{target_month}$")).first
+                    if item_m.is_visible(timeout=2000):
+                        item_m.click(force=True)
+            except Exception as me:
+                log(f"DOM fallback tháng: {me}")
+
+        self._wait_for_grid_ready(page, timeout_ms=30000, log_func=log)
+        if self.stop_requested:
+            return {"status": "stopped", "rows": 0, "file_path": None}
+
+        # 2. Chọn Trạng thái HS = 'Hồ sơ cảnh báo'
+        hs_target = "Hồ sơ cảnh báo"
+        log(f"🏷️ [Cảnh báo] Đang chọn Trạng thái HS: '{hs_target}'...")
+        hs_res = page.evaluate("""(targetText) => {
+            const out = { selected: false, controlName: '', actualText: '' };
+            const targetLow = targetText.trim().toLowerCase();
+            try {
+                const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
+                const selectOnCombo = (cb, nameHint) => {
+                    if (!cb || typeof cb.GetItemCount !== 'function' || typeof cb.GetItem !== 'function') return false;
+                    const cnt = cb.GetItemCount();
+                    for (let i = 0; i < cnt; i++) {
+                        const it = cb.GetItem(i);
+                        const txt = it && it.text ? String(it.text).trim().toLowerCase() : '';
+                        if (txt === targetLow || txt.includes(targetLow)) {
+                            cb.SetSelectedIndex(i);
+                            if (typeof cb.ProcessItemClick === 'function') cb.ProcessItemClick(i);
+                            if (typeof cb.HideDropDown === 'function') cb.HideDropDown();
+                            out.selected = true;
+                            out.controlName = cb.name || nameHint || '';
+                            out.actualText = (typeof cb.GetText === 'function' ? cb.GetText() : (it.text || '')) || '';
+                            window.__cbTrangThaiHSName = out.controlName;
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                const knownNames = ['cb_TrangThaiHS', 'cbx_TrangThaiHS', 'cb_TrangThaiHoSo', 'cbx_TrangThaiHoSo'];
+                for (const nm of knownNames) {
+                    const cb = window[nm] || (cc ? cc.GetByName(nm) : null);
+                    if (selectOnCombo(cb, nm)) return out;
+                }
+                if (cc && typeof cc.ForEachControl === 'function') {
+                    let done = false;
+                    cc.ForEachControl(c => {
+                        if (!done && selectOnCombo(c, c && c.name ? c.name : '')) done = true;
+                    });
+                }
+            } catch (e) {}
+            return out;
+        }""", hs_target)
+
+        if not (isinstance(hs_res, dict) and hs_res.get("selected")):
+            # DOM Fallback tìm nhãn "Trạng thái HS" -> mở dropdown kế bên -> chọn item
+            clicked_dd = page.evaluate("""() => {
+                const els = Array.from(document.querySelectorAll('td, label, span, div'));
+                for (const el of els) {
+                    const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (txt === 'Trạng thái HS:' || txt === 'Trạng thái HS') {
+                        const row = el.closest('tr') || el.parentElement;
+                        if (row) {
+                            const btn = row.querySelector('td.dxeButtonEditButton, [id$="_B-1"], [id$="_B-1Img"]');
+                            if (btn) { btn.click(); return true; }
+                        }
+                    }
+                }
+                return false;
+            }""")
+            if clicked_dd:
+                time.sleep(0.4)
+                item_hs = page.locator(".dxeListBoxItem, td.dxeListBoxItem_EIS").filter(
+                    has_text=re.compile(re.escape(hs_target), re.IGNORECASE)
+                ).first
+                if item_hs.is_visible(timeout=2000):
+                    item_hs.click(force=True)
+
+        actual_hs = str(page.evaluate("""() => {
+            try {
+                const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
+                const nm = window.__cbTrangThaiHSName || '';
+                const cb = (nm && (window[nm] || (cc ? cc.GetByName(nm) : null)))
+                    || window.cb_TrangThaiHS
+                    || (cc ? cc.GetByName('cb_TrangThaiHS') : null);
+                if (cb && typeof cb.GetText === 'function') return cb.GetText() || '';
+                if (nm) {
+                    const inp = document.getElementById(nm + '_I');
+                    if (inp) return inp.value || '';
+                }
+            } catch (e) {}
+            return '';
+        }""") or "").strip()
+
+        if actual_hs and hs_target.lower() not in actual_hs.lower():
+            raise Exception(f"Không thể chọn Trạng thái HS '{hs_target}' (giá trị thực tế: '{actual_hs}').")
+        if not actual_hs and not (isinstance(hs_res, dict) and hs_res.get("selected")):
+            raise Exception("Không tìm thấy ô chọn Trạng thái HS ('Hồ sơ cảnh báo') trên trang /DanhSachHSKCB/Index.")
+
+        log(f"✅ [Cảnh báo] Đã chọn Trạng thái HS '{actual_hs or hs_target}'!")
+        self._wait_for_grid_ready(page, timeout_ms=30000, log_func=log)
+
+        # 3. Chọn Trạng thái TT = 'Chưa đề nghị thanh toán'
+        tt_target = "Chưa đề nghị thanh toán"
+        log(f"🏷️ [Cảnh báo] Đang chọn Trạng thái TT: '{tt_target}'...")
+        tt_selected = page.evaluate("""(stText) => {
+            try {
+                const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
+                const cb = window.cb_TrangThaiTT || (cc ? cc.GetByName('cb_TrangThaiTT') : null);
+                if (cb) {
+                    const targetLow = stText.trim().toLowerCase();
+                    const count = typeof cb.GetItemCount === 'function' ? cb.GetItemCount() : 0;
+                    for (let i = 0; i < count; i++) {
+                        const it = cb.GetItem(i);
+                        if (it && it.text && it.text.trim().toLowerCase() === targetLow) {
+                            cb.SetSelectedIndex(i);
+                            if (typeof cb.ProcessItemClick === 'function') cb.ProcessItemClick(i);
+                            if (typeof cb.HideDropDown === 'function') cb.HideDropDown();
+                            return true;
+                        }
+                    }
+                    for (let i = 0; i < count; i++) {
+                        const it = cb.GetItem(i);
+                        if (it && it.text && it.text.trim().toLowerCase().includes(targetLow)) {
+                            cb.SetSelectedIndex(i);
+                            if (typeof cb.ProcessItemClick === 'function') cb.ProcessItemClick(i);
+                            if (typeof cb.HideDropDown === 'function') cb.HideDropDown();
+                            return true;
+                        }
+                    }
+                }
+            } catch (e) {}
+            return false;
+        }""", tt_target)
+        if not tt_selected:
+            btn_cb = page.locator("#cb_TrangThaiTT_B-1, #cb_TrangThaiTT_B-1Img").first
+            if btn_cb.is_visible(timeout=2000):
+                btn_cb.click(force=True)
+                time.sleep(0.4)
+                item_tt = page.locator("#cb_TrangThaiTT_DDD_L_LBT td, .dxeListBoxItem").filter(
+                    has_text=re.compile(re.escape(tt_target), re.IGNORECASE)
+                ).first
+                if item_tt.is_visible(timeout=1500):
+                    item_tt.click(force=True)
+
+        actual_tt = str(page.evaluate("""() => {
+            const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
+            const cb = window.cb_TrangThaiTT || (cc ? cc.GetByName('cb_TrangThaiTT') : null);
+            if (cb && typeof cb.GetText === 'function') return cb.GetText() || '';
+            const inp = document.getElementById('cb_TrangThaiTT_I');
+            return inp ? (inp.value || '') : '';
+        }""") or "").strip()
+        if actual_tt and tt_target.lower() not in actual_tt.lower():
+            raise Exception(f"Không thể chọn Trạng thái TT '{tt_target}' (giá trị thực tế: '{actual_tt}').")
+
+        log(f"✅ [Cảnh báo] Đã chọn Trạng thái TT '{actual_tt or tt_target}'!")
+        self._wait_for_grid_ready(page, timeout_ms=30000, log_func=log)
+        if self.stop_requested:
+            return {"status": "stopped", "rows": 0, "file_path": None}
+
+        # 4. Tìm kiếm & kiểm tra số lượng
+        log("🔍 [Cảnh báo] Bấm 'Tìm kiếm' và chờ Cổng BHYT trả dữ liệu...")
+        def _trigger_warn_search():
+            searched = page.evaluate("""() => {
+                try {
+                    const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
+                    const btn = window.bt_TimKiem || (cc ? (cc.GetByName('bt_TimKiem') || cc.GetByName('btnTimKiem')) : null);
+                    if (btn && typeof btn.DoClick === 'function') { btn.DoClick(); return true; }
+                } catch (e) {}
+                return false;
+            }""")
+            if not searched:
+                s_el = page.locator("#bt_TimKiem_CD, #bt_TimKiem, #btnTimKiem").first
+                if s_el.is_visible(timeout=2000):
+                    s_el.click(force=True)
+
+        self._wait_for_grid_callback_cycle(page, "gvDanhSachHoSo", _trigger_warn_search, timeout_ms=600000, log_func=log)
+        if self.stop_requested:
+            return {"status": "stopped", "rows": 0, "file_path": None}
+
+        pager_w = self._get_grid_pager_info(page, "gvDanhSachHoSo")
+        expected_total = pager_w.get("total_items")
+        log(f"📊 [Cảnh báo] Cổng hiển thị: {expected_total if expected_total is not None else '?'} hồ sơ cảnh báo.")
+        if pager_w.get("is_empty") and expected_total == 0:
+            log("ℹ️ Danh sách 'Hồ sơ cảnh báo - Chưa đề nghị thanh toán' có 0 hồ sơ -> Bỏ qua bước gộp cảnh báo.")
+            return {"status": "empty", "rows": 0, "expected_rows": 0, "file_path": None, "month": target_month, "year": target_year}
+
+        # 5. Xuất Excel
+        try:
+            close_old = page.locator("#PopupExport_HCB-1, .dxpc-closeBtn").first
+            if close_old.is_visible(timeout=500):
+                close_old.click(force=True)
+                time.sleep(0.3)
+        except Exception:
+            pass
+
+        log("📥 [Cảnh báo] Đang kích hoạt Xuất Excel...")
+        page.evaluate("""() => {
+            try {
+                const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
+                const btn = window.btnExport || (cc ? cc.GetByName('btnExport') : null);
+                if (btn && typeof btn.DoClick === 'function') btn.DoClick();
+            } catch (e) {}
+        }""")
+        btn_down_loc = page.locator("#btnExportExcel_CD, #btnExportExcel, .dxbButton:has-text('Xuất excel')").first
+        try:
+            btn_down_loc.wait_for(state="visible", timeout=10000)
+        except Exception:
+            time.sleep(1.0)
+
+        stop_hb = threading.Event()
+        def _hb_warn():
+            st = time.time()
+            while not stop_hb.wait(10.0) and not self.stop_requested:
+                log(f"⏳ [Heartbeat] Đang chờ Cổng BHYT xuất file Hồ sơ cảnh báo... ({int(time.time() - st)}s)")
+
+        hb_t = threading.Thread(target=_hb_warn, daemon=True)
+        hb_t.start()
+        try:
+            with page.expect_download(timeout=1200000) as download_info:
+                clicked_exp = page.evaluate("""() => {
+                    try {
+                        const cc = window.ASPxClientControl ? window.ASPxClientControl.GetControlCollection() : null;
+                        const btn = window.btnExportExcel || (cc ? cc.GetByName('btnExportExcel') : null);
+                        if (btn && typeof btn.DoClick === 'function') { btn.DoClick(); return true; }
+                    } catch (e) {}
+                    return false;
+                }""")
+                if not clicked_exp and btn_down_loc.is_visible(timeout=5000):
+                    btn_down_loc.click(force=True)
+            download = download_info.value
+            download.save_as(temp_raw_path)
+        finally:
+            stop_hb.set()
+            try:
+                hb_t.join(timeout=1.0)
+            except Exception:
+                pass
+
+        try:
+            with open(temp_raw_path, "rb") as f_chk:
+                head = f_chk.read(4)
+            if head != b"PK\x03\x04":
+                raise Exception("Tệp Hồ sơ cảnh báo tải về không đúng định dạng .xlsx.")
+
+            df_norm = normalize_warning_excel_to_loi_df(temp_raw_path)
+            if df_norm.empty:
+                log("ℹ️ Tệp Hồ sơ cảnh báo không chứa dòng dữ liệu hợp lệ nào.")
+                return {"status": "empty", "rows": 0, "expected_rows": expected_total, "file_path": None, "month": target_month, "year": target_year}
+
+            write_df_preserving_text_excel_safe(df_norm, norm_path)
+            log(f"✅ Đã tải & chuẩn hóa {len(df_norm)} dòng Hồ sơ cảnh báo (nhãn 'DS cảnh báo') -> {os.path.basename(norm_path)}")
+            return {
+                "status": "success",
+                "rows": len(df_norm),
+                "expected_rows": expected_total,
+                "file_path": norm_path,
+                "month": target_month,
+                "year": target_year,
+            }
+        finally:
+            if os.path.exists(temp_raw_path):
+                try:
+                    os.remove(temp_raw_path)
+                except Exception:
+                    pass
+
+    # =========================================================================
     # LUỒNG C MỚI (CÔNG NGHỆ DIRECT URL DOWNLOAD & KHÔNG MỞ POPUP)
     # =========================================================================
     def run_flow_c(
@@ -1233,14 +1680,18 @@ class PortalAutomationService:
         to_stt: int = 100,
         filter_col5: str = "1",
         log_func: Optional[Callable[[str], None]] = None,
-        client_token: str = ""
+        client_token: str = "",
+        tai_canh_bao: bool = True,
+        thang: Optional[Union[int, str]] = None,
+        nam: Optional[Union[int, str]] = None,
     ) -> Dict[str, Any]:
         """
         LUỒNG C MỚI: Tự động tải Danh sách lỗi chi tiết QĐ 3176 siêu tốc.
         - Chạy Chrome/Edge native có sẵn trên máy.
         - Lọc Today, Cột 5 = 1, Hiển thị 100 dòng, sắp xếp Thời gian mới nhất lên đầu.
         - Tải trực tiếp bằng Direct HTTP URL: ExportExcelKPG_New?maGd={maGD} (Không mở Popup).
-        - Gộp file và lọc trùng dòng dữ liệu sạch sẽ thành HoSoLoiChiTiet.xlsx.
+        - Nếu bật tai_canh_bao=True (mặc định): tiếp tục tải 'Hồ sơ cảnh báo - Chưa đề nghị thanh toán',
+          chuẩn hóa nhãn 'DS cảnh báo' rồi gộp chung vào HoSoLoiChiTiet.xlsx.
         """
         if self.is_busy:
             raise Exception(f"Hệ thống đang thực thi một tác vụ khác (Luồng {self.current_flow}). Vui lòng chờ hoặc bấm 'Dừng' trước khi chạy mới.")
@@ -1519,7 +1970,36 @@ class PortalAutomationService:
 
                 log(f"\n📦 ĐÃ TẢI XONG TỔNG CỘNG {downloaded_count} FILE HỒ SƠ LỖI (Thất bại: {len(still_failed)}).")
 
-                # 8. GỘP FILE EXCEL VÀ LỌC DÒNG TRÙNG
+                # 7.5. TẢI KÈM DANH SÁCH HỒ SƠ CẢNH BÁO - CHƯA ĐỀ NGHỊ THANH TOÁN (nếu bật)
+                warning_rows = 0
+                warning_error = ""
+                if tai_canh_bao and not self.stop_requested:
+                    log("\n⚠️ [Bước bổ sung] Đang tải danh sách 'Hồ sơ cảnh báo - Chưa đề nghị thanh toán'...")
+                    try:
+                        warn_res = self._download_warning_list_on_page(
+                            page=page,
+                            thang=thang,
+                            nam=nam,
+                            save_dir=self.temp_error_dir,
+                            log_func=log,
+                        )
+                        warning_rows = int(warn_res.get("rows", 0) or 0)
+                    except Exception as w_err:
+                        warning_error = str(w_err)
+                        log(f"⚠️ Không thể tải Danh sách hồ sơ cảnh báo (vẫn bảo toàn & gộp các tệp lỗi QĐ 3176 đã tải): {w_err}")
+
+                if self.stop_requested:
+                    log(f"🛑 TIẾN TRÌNH LUỒNG C ĐÃ BỊ DỪNG LẠI THEO YÊU CẦU! Đã tải {downloaded_count} gói lỗi.")
+                    return {
+                        "status": "stopped",
+                        "downloaded_count": downloaded_count,
+                        "warning_enabled": bool(tai_canh_bao),
+                        "warning_rows": warning_rows,
+                        "warning_error": warning_error,
+                        "message": f"Tiến trình đã được dừng theo yêu cầu. Đã tải {downloaded_count} gói lỗi."
+                    }
+
+                # 8. GỘP FILE EXCEL VÀ LỌC DÒNG TRÙNG (gồm cả file lỗi QĐ 3176 + DS cảnh báo)
                 log("📊 Đang tiến hành gộp dữ liệu các file Excel và loại bỏ các dòng trùng lặp...")
                 final_output_file = os.path.join(self.upload_dir, "HoSoLoiChiTiet.xlsx")
                 summary = self.merge_excel_files(self.temp_error_dir, final_output_file, log_func=log)
@@ -1528,19 +2008,26 @@ class PortalAutomationService:
                 context.storage_state(path=self.session_file)
 
                 failed_file_cnt = summary.get("failed_file_count", 0)
-                final_status = "partial" if (still_failed or failed_file_cnt > 0) else "success"
+                final_status = "partial" if (still_failed or failed_file_cnt > 0 or warning_error) else "success"
+                warn_suffix = (
+                    f" (gồm {warning_rows} dòng DS cảnh báo)"
+                    if (tai_canh_bao and not warning_error)
+                    else (f" (lỗi tải DS cảnh báo: {warning_error})" if warning_error else "")
+                )
                 if final_status == "partial":
                     log(
                         f"⚠️ CẢNH BÁO THIẾU DỮ LIỆU LUỒNG C: {len(still_failed)} gói tải lỗi, "
-                        f"{failed_file_cnt} file không đọc được. Vui lòng kiểm tra lại các gói lỗi trước khi đối soát!"
+                        f"{failed_file_cnt} file không đọc được"
+                        + (f", lỗi tải DS cảnh báo: {warning_error}" if warning_error else "")
+                        + ". Vui lòng kiểm tra lại trước khi đối soát!"
                     )
                     msg_res = (
-                        f"Hoàn tất có cảnh báo: Tải được {downloaded_count} gói lỗi ({summary['unique_records']} dòng), "
-                        f"nhưng có {len(still_failed)} gói tải lỗi và {failed_file_cnt} file hỏng."
+                        f"Hoàn tất có cảnh báo: Tải được {downloaded_count} gói lỗi ({summary['unique_records']} dòng){warn_suffix}, "
+                        f"có {len(still_failed)} gói tải lỗi và {failed_file_cnt} file hỏng."
                     )
                 else:
                     log("🌟 QUY TRÌNH LUỒNG C MỚI ĐÃ HOÀN TẤT TRỌN VẸN!")
-                    msg_res = f"Tải thành công {downloaded_count} gói lỗi, tổng hợp thành {summary['unique_records']} bản ghi duy nhất."
+                    msg_res = f"Tải thành công {downloaded_count} gói lỗi{warn_suffix}, tổng hợp thành {summary['unique_records']} bản ghi duy nhất."
 
                 return {
                     "status": final_status,
@@ -1548,6 +2035,9 @@ class PortalAutomationService:
                     "failed_count": len(still_failed),
                     "failed_records": still_failed,
                     "portal_total_items": portal_total_items,
+                    "warning_enabled": bool(tai_canh_bao),
+                    "warning_rows": warning_rows,
+                    "warning_error": warning_error,
                     "file_path": final_output_file,
                     "summary": summary,
                     "message": msg_res

@@ -56,6 +56,37 @@ Nguyên tắc:
 
 ## Nhật ký thay đổi
 
+## 2026-12-26 09:30 - Antigravity (Tích Hợp Tự Động Tải & Gộp "Hồ Sơ Cảnh Báo - Chưa ĐNTT" Vào Luồng C)
+
+### Mục tiêu
+- Coi danh sách **`Hồ sơ cảnh báo - Chưa đề nghị thanh toán`** (mã `258`, `259`...) là 1 dạng danh sách lỗi, giữ nguyên `listbh.xlsx` (Luồng B), tự động tải kèm trong **Luồng C** (có ô tích chọn mặc định bật sẵn), chuẩn hóa nhãn `"DS cảnh báo"` và gộp chung thành 1 tệp `HoSoLoiChiTiet.xlsx` duy nhất.
+
+### Thay đổi
+- `web_app/services/portal_automation.py`:
+  - Thêm `normalize_warning_excel_to_loi_df()` đọc file cảnh báo 22 cột, bảo toàn số `0` cuối `MA_LK`, chuẩn hóa `_CC -> /CC`, giữ nguyên `MALOI` (cắt đuôi `.0`), làm sạch `\n` và gắn nhãn `"DS cảnh báo: <Miêu tả>"` (hoặc `"DS cảnh báo"` nếu rỗng), `MA_GD = "DS_CANH_BAO"`.
+  - Thêm `PortalAutomationService._download_warning_list_on_page()` chạy trên cùng phiên đăng nhập tại `/DanhSachHSKCB/Index`: chọn Kỳ quyết toán `Tháng/Năm`, `Trạng thái HS = 'Hồ sơ cảnh báo'` (tự quét DevExpress `ASPxClientControl.GetControlCollection()` + DOM fallback + xác nhận `GetText()`), `Trạng thái TT = 'Chưa đề nghị thanh toán'`, bỏ qua nếu `0` hồ sơ, tải Excel với Heartbeat 10s, chuẩn hóa thành `STT_9999_DS_CANH_BAO.xlsx` trong `temp_error_dir`.
+  - Mở rộng `run_flow_c()` thêm `tai_canh_bao: bool = True`, `thang`, `nam`: tải lỗi QĐ 3176 trước -> tải & chuẩn hóa Hồ sơ cảnh báo -> gộp chung bằng `merge_excel_files()` thành `HoSoLoiChiTiet.xlsx` (nếu bước cảnh báo lỗi vẫn giữ các gói QĐ 3176 và đánh dấu `partial`).
+- `web_app/services/excel_service.py`:
+  - Cập nhật `load_hosoloichitiet()` nhận thêm cột `Miêu tả` -> `MOTALOI`, làm sạch `\n`/khoảng trắng và đuôi `.0` của `MALOI`, tự gắn nhãn `"DS cảnh báo: ..."` khi nạp thủ công file thô có cột `Trạng thái HS` chứa `"cảnh báo"`.
+- `web_app/services/ma_may_lookup_service.py`:
+  - Theo chốt 3a: `parse_ma_may_error_info()` loại trừ dòng `"DS cảnh báo"` và mã `"258"` không kèm mã DVKT cụ thể để không chạy tra cứu SQL `XML3_CV130` và không sinh dòng trống ở sheet `'Tra cứu'`.
+- `web_app/main.py`:
+  - `validate_reconciliation_files()`: chỉ kiểm tra khoảng `Ngày ra` khi tất cả các dòng đều có `Ngày ra` (`df_hsloi["Ngày ra"].notna().all()`), tránh chặn nhầm file gộp QĐ 3176 (không `Ngày ra`) + `DS cảnh báo` (có `Ngày ra` hôm nay).
+  - `POST /api/automation/v2/flow-c`: nhận `taiCanhBao`/`tai_canh_bao` (mặc định `True`), `thang`, `nam` và trả thêm `warning_enabled`, `warning_rows`, `warning_error`.
+- `portal_downloader/downloader_server.py`, `web_app/templates/portal_automation.html`, `portal_downloader/templates/index.html`, `client_runner/client_agent.py`:
+  - Bổ sung checkbox **`c_taiCanhBao` / `c_tai_canh_bao` mặc định bật sẵn (`checked` / `True`)** ngay trong cấu hình Luồng C và truyền đồng bộ qua cả Luồng C lẫn chuỗi gộp `B + C`.
+- `tests/test_safety_and_regression.py`: bổ sung `test_flow_c_warning_list_normalization_merge_and_no_sql_lookup()`.
+- Đồng bộ tài liệu: `Project.md`, `INSTALL_WEB.md`, `xml_validation_tool_spec.md`.
+
+### Nghiệp vụ ảnh hưởng
+- Luồng C tự động thu thập cả lỗi chặn QĐ 3176 và Hồ sơ cảnh báo chưa đề nghị thanh toán (mã `258`, `259`...); `listbh.xlsx` (Luồng B) giữ nguyên không đổi. Khi ca cảnh báo được sửa và xuất hiện trong `listbh.xlsx` (`Hồ sơ đúng` / `Đã đề nghị thanh toán`), đối soát tự động chuyển `RESOLVED`.
+
+### Kiểm tra
+- `py_compile`, `tests/test_safety_and_regression.py`, `tests/test_xml_v2.py`, `tests/test_validation_integration.py` (chạy ở bước xác minh cuối).
+
+### Lưu ý cho phiên sau
+- Nếu Cổng BHYT đổi text hoặc tên control ComboBox `Trạng thái HS`, `_download_warning_list_on_page` sẽ ghi rõ `Không thể chọn Trạng thái HS 'Hồ sơ cảnh báo'` và vẫn bảo toàn các gói lỗi QĐ 3176.
+
 ## 2026-12-25 09:35 - Antigravity (Sửa Dứt Điểm Tra Cứu Mã Máy Nội Trú `STT = 0`, Lọc Cứng `MA_MAY` Rỗng & Giải Mã Ekip Nhiều CCHN)
 
 ### Mục tiêu

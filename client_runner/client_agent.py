@@ -173,6 +173,7 @@ class ClientAgentHTTPHandler(BaseHTTPRequestHandler):
             from_stt = body.get("fromSTT", body.get("from_stt", None))
             to_stt = body.get("toSTT", body.get("to_stt", None))
             filter_col5 = body.get("filterCol5", body.get("filter_col5", "1"))
+            tai_canh_bao = bool(body.get("taiCanhBao", body.get("tai_canh_bao", True)))
 
             if path == '/api/run-flow-b':
                 ACTIVE_CLIENT_GUI.trigger_flow_from_web(
@@ -184,7 +185,8 @@ class ClientAgentHTTPHandler(BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps({"status": "started", "flow": "B", "message": "Đã khởi chạy Luồng B trên máy trạm!"}, ensure_ascii=False).encode('utf-8'))
             else:
                 ACTIVE_CLIENT_GUI.trigger_flow_from_web(
-                    'C', from_d, to_d, srv, from_stt=from_stt, to_stt=to_stt, filter_col5=filter_col5
+                    'C', from_d, to_d, srv, thang=thang, nam=nam,
+                    from_stt=from_stt, to_stt=to_stt, filter_col5=filter_col5, tai_canh_bao=tai_canh_bao
                 )
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json; charset=utf-8')
@@ -238,6 +240,7 @@ class ClientRPAGui:
         self.b_tai_chua_de_nghi = tk.BooleanVar(value=False)
         self.c_from_stt = tk.StringVar(value="1")
         self.c_to_stt = tk.StringVar(value="100")
+        self.c_tai_canh_bao = tk.BooleanVar(value=True)
 
         self._log_lock = threading.Lock()
         self.rpa_service = PortalAutomationService(
@@ -279,6 +282,7 @@ class ClientRPAGui:
         from_stt=None,
         to_stt=None,
         filter_col5="1",
+        tai_canh_bao=True,
     ):
         """WebApp kích hoạt chạy Luồng B hoặc C từ xa trên máy trạm này"""
         if from_d:
@@ -314,9 +318,18 @@ class ClientRPAGui:
                 daemon=True,
             ).start()
         else:
+            self.root.after(0, lambda: self.c_tai_canh_bao.set(bool(tai_canh_bao)))
             threading.Thread(
                 target=self._run_flow_c_worker,
-                kwargs={"is_from_web": True, "from_stt": from_stt, "to_stt": to_stt, "filter_col5": filter_col5},
+                kwargs={
+                    "is_from_web": True,
+                    "from_stt": from_stt,
+                    "to_stt": to_stt,
+                    "filter_col5": filter_col5,
+                    "tai_canh_bao": bool(tai_canh_bao),
+                    "thang": thang,
+                    "nam": nam,
+                },
                 daemon=True,
             ).start()
 
@@ -339,6 +352,7 @@ class ClientRPAGui:
                     self.portal_user.set(cfg.get("portal_user", "066091019320"))
                     self.portal_pass.set(cfg.get("portal_pass", "Nguyenhong123@"))
                     self.portal_url.set(cfg.get("portal_url", "https://gdbhyt.baohiemxahoi.gov.vn/"))
+                    self.c_tai_canh_bao.set(bool(cfg.get("c_tai_canh_bao", True)))
             except Exception:
                 pass
 
@@ -351,6 +365,7 @@ class ClientRPAGui:
             "portal_user": self.portal_user.get().strip(),
             "portal_pass": self.portal_pass.get().strip(),
             "portal_url": self.portal_url.get().strip(),
+            "c_tai_canh_bao": bool(self.c_tai_canh_bao.get()),
         }
         try:
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
@@ -438,7 +453,9 @@ class ClientRPAGui:
         tk.Label(stt_frame, text="Luồng C - Từ STT:", font=("Segoe UI", 8), bg=self.card_bg, fg=self.text_sec).pack(side=tk.LEFT)
         tk.Entry(stt_frame, textvariable=self.c_from_stt, font=("Segoe UI", 9), bg="#0f172a", fg=self.text_main, insertbackground=self.text_main, bd=1, relief=tk.SOLID, width=6, justify="center").pack(side=tk.LEFT, padx=(5, 10), ipady=2)
         tk.Label(stt_frame, text="Đến STT:", font=("Segoe UI", 8), bg=self.card_bg, fg=self.text_sec).pack(side=tk.LEFT)
-        tk.Entry(stt_frame, textvariable=self.c_to_stt, font=("Segoe UI", 9), bg="#0f172a", fg=self.text_main, insertbackground=self.text_main, bd=1, relief=tk.SOLID, width=6, justify="center").pack(side=tk.LEFT, padx=(5, 0), ipady=2)
+        tk.Entry(stt_frame, textvariable=self.c_to_stt, font=("Segoe UI", 9), bg="#0f172a", fg=self.text_main, insertbackground=self.text_main, bd=1, relief=tk.SOLID, width=6, justify="center").pack(side=tk.LEFT, padx=(5, 12), ipady=2)
+        chk_cb = tk.Checkbutton(stt_frame, text="Tải kèm HS cảnh báo", variable=self.c_tai_canh_bao, font=("Segoe UI", 8, "bold"), bg=self.card_bg, fg="#fbbf24", selectcolor="#0f172a", activebackground=self.card_bg, activeforeground="#ffffff")
+        chk_cb.pack(side=tk.LEFT)
 
         # Card 3: Action Buttons
         card3 = tk.Frame(self.root, bg=self.card_bg, padx=15, pady=12)
@@ -639,7 +656,7 @@ class ClientRPAGui:
             daemon=True,
         ).start()
 
-    def _run_flow_c_worker(self, is_from_web: bool = False, from_stt=None, to_stt=None, filter_col5="1"):
+    def _run_flow_c_worker(self, is_from_web: bool = False, from_stt=None, to_stt=None, filter_col5="1", tai_canh_bao=None, thang=None, nam=None):
         from_d = self.from_date.get().strip()
         to_d = self.to_date.get().strip()
         srv = self.server_url.get().strip().rstrip("/")
@@ -655,11 +672,14 @@ class ClientRPAGui:
         except Exception:
             use_to_stt = 100
         use_filter_col5 = str(filter_col5 if filter_col5 is not None else "1").strip()
+        use_tai_cb = bool(self.c_tai_canh_bao.get()) if tai_canh_bao is None else bool(tai_canh_bao)
+        use_thang = thang if (thang is not None and str(thang).strip()) else self.b_thang.get().strip()
+        use_nam = nam if (nam is not None and str(nam).strip()) else self.b_nam.get().strip()
 
         self.is_running = True
         self._sync_rpa_config()
         self.last_status = {"status": "running", "flow": "C", "message": "Đang chạy Luồng C (Tải danh sách lỗi chi tiết)...", "error": None}
-        self.log(f"=== BẮT ĐẦU LUỒNG C (STT {use_from_stt} -> {use_to_stt}) ===")
+        self.log(f"=== BẮT ĐẦU LUỒNG C (STT {use_from_stt} -> {use_to_stt}, Kèm HS cảnh báo: {'CÓ' if use_tai_cb else 'KHÔNG'}) ===")
 
         try:
             res = self.rpa_service.run_flow_c(
@@ -668,6 +688,9 @@ class ClientRPAGui:
                 filter_col5=use_filter_col5,
                 log_func=self.log,
                 client_token="",
+                tai_canh_bao=use_tai_cb,
+                thang=use_thang,
+                nam=use_nam,
             )
             flow_status = res.get("status", "success")
             if flow_status == "stopped":
@@ -769,13 +792,17 @@ class ClientRPAGui:
             rows_b = res_b.get("rows", 0)
 
             # Bước 2/3: Luồng C
-            self.log("▶ Bước 2/3: Chạy Luồng C...")
+            use_tai_cb = bool(self.c_tai_canh_bao.get())
+            self.log(f"▶ Bước 2/3: Chạy Luồng C (Kèm HS cảnh báo: {'CÓ' if use_tai_cb else 'KHÔNG'})...")
             res_c = self.rpa_service.run_flow_c(
                 from_stt=use_from_stt,
                 to_stt=use_to_stt,
                 filter_col5="1",
                 log_func=self.log,
                 client_token="",
+                tai_canh_bao=use_tai_cb,
+                thang=use_thang,
+                nam=use_nam,
             )
             status_c = res_c.get("status", "success")
             if status_c not in ("success", "partial"):

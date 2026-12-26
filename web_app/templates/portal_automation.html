@@ -671,6 +671,15 @@
                                 <input type="number" id="c_toSTT" class="form-control" value="100" min="1" placeholder="Đến" oninput="updateBCSummary()" onchange="updateBCSummary()">
                             </div>
                         </div>
+                        <div class="form-group full" style="margin-top: 4px;">
+                            <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-weight:600; color:var(--text-primary); text-transform:none;">
+                                <input type="checkbox" id="c_taiCanhBao" checked style="width:18px; height:18px; cursor:pointer;" onchange="updateBCSummary()">
+                                <span>Tải kèm danh sách "Hồ sơ cảnh báo - Chưa đề nghị thanh toán" (gộp vào danh sách lỗi)</span>
+                            </label>
+                            <span style="font-size:11px; color:var(--text-secondary); margin-left:26px; display:block; margin-top:2px;">
+                                💡 Luồng C sẽ tải danh sách lỗi QĐ 3176 trước &rarr; tải Hồ sơ cảnh báo (theo Tháng/Năm đã chọn ở Luồng B) với nhãn <b>DS cảnh báo</b> &rarr; gộp chung thành <code>HoSoLoiChiTiet.xlsx</code>.
+                            </span>
+                        </div>
                     </div>
 
                     <button id="btnRunFlowC" class="btn-action btn-primary" onclick="startFlowC()">
@@ -1131,9 +1140,10 @@
             const col5 = document.getElementById('c_filterCol5')?.value.trim() || '1';
             const s1 = document.getElementById('c_fromSTT')?.value || '1';
             const s2 = document.getElementById('c_toSTT')?.value || '100';
+            const warnOn = document.getElementById('c_taiCanhBao')?.checked ? 'Có' : 'Không';
             const fd = document.getElementById('sync_fromDate')?.value || '-';
             const td = document.getElementById('sync_toDate')?.value || '-';
-            el.innerHTML = `<strong>B:</strong> Tháng <b>${m}/${y}</b> (Gộp Chưa ĐN: <b>${merged}</b>) &nbsp;&raquo;&nbsp; <strong>C:</strong> Cột 5=<b>${col5}</b>, STT <b>${s1}–${s2}</b> &nbsp;&raquo;&nbsp; <strong>Đối soát:</strong> <b>${fd}</b> đến <b>${td}</b>`;
+            el.innerHTML = `<strong>B:</strong> Tháng <b>${m}/${y}</b> (Gộp Chưa ĐN: <b>${merged}</b>) &nbsp;&raquo;&nbsp; <strong>C:</strong> Cột 5=<b>${col5}</b>, STT <b>${s1}–${s2}</b>, Cảnh báo: <b>${warnOn}</b> &nbsp;&raquo;&nbsp; <strong>Đối soát:</strong> <b>${fd}</b> đến <b>${td}</b>`;
         }
         initDateRanges();
 
@@ -1163,6 +1173,9 @@
 
         // KÍCH HOẠT LUỒNG C MỚI
         async function startFlowC() {
+            const taiCanhBao = document.getElementById('c_taiCanhBao') ? document.getElementById('c_taiCanhBao').checked : true;
+            const thangVal = document.getElementById('b_thang')?.value.trim() || String(new Date().getMonth() + 1);
+            const namVal = document.getElementById('b_nam')?.value.trim() || String(new Date().getFullYear());
             const payload = {
                 maCoSoKCB: document.getElementById('common_maCSKCB').value.trim(),
                 username: document.getElementById('common_username').value.trim(),
@@ -1170,6 +1183,9 @@
                 filterCol5: document.getElementById('c_filterCol5').value.trim(),
                 fromSTT: parseInt(document.getElementById('c_fromSTT').value, 10) || 1,
                 toSTT: parseInt(document.getElementById('c_toSTT').value, 10) || 100,
+                taiCanhBao: taiCanhBao,
+                thang: thangVal,
+                nam: namVal,
                 clientToken: myClientToken
             };
 
@@ -1318,6 +1334,7 @@
             const filterCol5 = document.getElementById('c_filterCol5')?.value.trim() || '1';
             const fromSTT = parseInt(document.getElementById('c_fromSTT')?.value, 10) || 1;
             const toSTT = parseInt(document.getElementById('c_toSTT')?.value, 10) || 100;
+            const taiCanhBao = document.getElementById('c_taiCanhBao') ? document.getElementById('c_taiCanhBao').checked : true;
             const commonCreds = {
                 maCoSoKCB: document.getElementById('common_maCSKCB').value.trim(),
                 username: document.getElementById('common_username').value.trim(),
@@ -1358,7 +1375,7 @@
                 // BƯỚC 2/3: LUỒNG C
                 statusBadge.className = 'badge badge-running';
                 statusBadge.textContent = 'Bước 2/3: Đang chạy Luồng C...';
-                appendLog(`\n▶ Bước 2/3: Chạy Luồng C (Cột 5 = '${filterCol5}', STT ${fromSTT} -> ${toSTT})...`);
+                appendLog(`\n▶ Bước 2/3: Chạy Luồng C (Cột 5 = '${filterCol5}', STT ${fromSTT} -> ${toSTT}, Cảnh báo: ${taiCanhBao ? 'CÓ' : 'KHÔNG'})...`);
 
                 const resC = await fetch('/api/automation/v2/flow-c', {
                     method: 'POST',
@@ -1367,7 +1384,10 @@
                         ...commonCreds,
                         filterCol5: filterCol5,
                         fromSTT: fromSTT,
-                        toSTT: toSTT
+                        toSTT: toSTT,
+                        taiCanhBao: taiCanhBao,
+                        thang: thangVal,
+                        nam: namVal
                     })
                 });
                 const dataC = await resC.json();

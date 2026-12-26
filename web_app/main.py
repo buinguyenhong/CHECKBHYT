@@ -1387,18 +1387,26 @@ async def run_automation_v2_flow_c(
     from_stt = int(data.get("fromSTT", 1))
     to_stt = int(data.get("toSTT", 100))
     client_token = str(data.get("clientToken", "")).strip()
+    tai_canh_bao = bool(data.get("taiCanhBao", data.get("tai_canh_bao", True)))
+    thang = data.get("thang", None)
+    nam = data.get("nam", None)
 
     portal_service.update_config(ma_cskcb=ma_cskcb, username=username, password=password)
 
     try:
-        add_portal_log(f"--- BẮT ĐẦU LUỒNG C MỚI (STT {from_stt} -> {to_stt}) ---")
+        add_portal_log(
+            f"--- BẮT ĐẦU LUỒNG C MỚI (STT {from_stt} -> {to_stt}, Kèm HS cảnh báo: {'CÓ' if tai_canh_bao else 'KHÔNG'}) ---"
+        )
         result = await asyncio.to_thread(
             portal_service.run_flow_c,
             from_stt,
             to_stt,
             filter_col5,
             add_portal_log,
-            client_token
+            client_token,
+            tai_canh_bao,
+            thang,
+            nam,
         )
         return {
             "status": result.get("status", "success"),
@@ -1407,6 +1415,9 @@ async def run_automation_v2_flow_c(
             "failed_count": result.get("failed_count", 0),
             "failed_records": result.get("failed_records", []),
             "portal_total_items": result.get("portal_total_items"),
+            "warning_enabled": result.get("warning_enabled", tai_canh_bao),
+            "warning_rows": result.get("warning_rows", 0),
+            "warning_error": result.get("warning_error", ""),
             "summary": result.get("summary", {}),
             "message": result.get("message", "Tải hoàn tất Luồng C.")
         }
@@ -1766,8 +1777,9 @@ def validate_reconciliation_files(from_date: str, to_date: str, include_errors: 
                     detail="Tệp HoSoLoiChiTiet.xlsx đã tải lên trống hoặc không chứa dữ liệu hợp lệ."
                 )
             
-            # Lọc theo khoảng ngày nếu file lỗi có cột "Ngày ra"
-            if "Ngày ra" in df_hsloi.columns:
+            # Lọc theo khoảng ngày nếu TẤT CẢ các dòng trong file lỗi đều có cột "Ngày ra" hợp lệ.
+            # Tránh chặn nhầm khi HoSoLoiChiTiet.xlsx gộp giữa lỗi QĐ 3176 (không có Ngày ra) và DS cảnh báo (có Ngày ra hôm nay).
+            if "Ngày ra" in df_hsloi.columns and df_hsloi["Ngày ra"].notna().all():
                 mask = (df_hsloi["Ngày ra"] >= tu_date) & (df_hsloi["Ngày ra"] <= den_date)
                 df_hsloi_filtered = df_hsloi.loc[mask]
                 if df_hsloi_filtered.empty:
